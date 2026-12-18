@@ -1,0 +1,210 @@
+import asyncio
+import logging
+import os
+from contextlib import asynccontextmanager, suppress
+from datetime import datetime, timedelta
+from typing import Literal
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from mangum import Mangum
+from pydantic import BaseModel, Field
+
+from backend.activities import ActivityRequirements
+from backend.agent import reason_with_strands
+from backend.auth import current_user
+from backend.exposure import analyze_photo
+from backend.models import ExposureProfile
+from backend.service import DhoopService
+from backend.store import Conflict, create_store, utc_now
+from backend.weather import ForecastProvider, WeatherUnavailable
+
+
+store = create_store()
+service = DhoopService(store, ForecastProvider(sample=os.getenv("DHOOP_WEATHER", "live") == "sample"))
+
+
+async def monitor():
+    while True:
+        try:
+            await asyncio.to_thread(service.run_due)
+        except Exception:
+            logging.exception("Background monitoring failed")
+        await asyncio.sleep(60)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    task = asyncio.create_task(monitor()) if os.getenv("DHOOP_MODE", "local") == "local" else None
+    yield
+    if task:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(title="Dhoop", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=os.getenv("DHOOP_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(","), allow_methods=["*"], allow_headers=["*"])
+handler = Mangum(app, lifespan="off")
+
+
+@app.exception_handler(KeyError)
+async def missing(request, exc):
+    return JSONResponse(status_code=404, content={"detail": str(exc)})
+
+
+@app.exception_handler(Conflict)
+async def conflict(request, exc):
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.exception_handler(WeatherUnavailable)
+async def provider_error(request, exc):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "weather": "sample" if service.provider.sample else "live"}
+
+
+@app.get("/spaces")
+def spaces(user=Depends(current_user)):
+    return store.list(user, "space")
+
+
+@app.post("/spaces", status_code=201)
+def create_space(profile: ExposureProfile, user=Depends(current_user)):
+    return store.put(user, "space", {"id": str(uuid4()), "profile": profile.model_dump(mode="json")})
+
+
+@app.get("/spaces/{key}")
+def get_space(key: str, user=Depends(current_user)):
+    return service.space(user, key)
+
+
+@app.put("/spaces/{key}")
+def update_space(key: str, profile: ExposureProfile, user=Depends(current_user)):
+    old = service.space(user, key)
+    updated = store.put(user, "space", {"id": key, "profile": profile.model_dump(mode="json")}, old["version"])
+    for task in store.list(user, "task"):
+        if task["space_id"] == key and task["next_check"]:
+            store.put(user, "task", {**task, "recommendation": None, "status": "MONITORING", "next_check": utc_now().isoformat()}, task["version"])
+    return updated
+
+
+@app.delete("/spaces/{key}", status_code=204)
+def delete_space(key: str, user=Depends(current_user)):
+    service.space(user, key)
+    if any(task["space_id"] == key and task["next_check"] for task in store.list(user, "task")):
+        raise HTTPException(409, "Cancel active tasks before deleting this space")
+    store.delete(user, "space", key)
+
+
+@app.get("/spaces/{key}/forecast")
+def forecast(key: str, user=Depends(current_user)):
+    return service.forecast(user, key)
+
+
+@app.post("/exposure/analyze")
+async def exposure(image: UploadFile = File(), heading: float | None = Form(None), consent: bool = Form(False), user=Depends(current_user)):
+    if not consent:
+        raise HTTPException(400, "Consent to image analysis is required")
+    try:
+        return await asyncio.to_thread(analyze_photo, await image.read(5_000_001), heading)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+class TaskCreate(BaseModel):
+    space_id: str
+    message: str = Field(min_length=1, max_length=500)
+    requirements: ActivityRequirements | None = None
+
+
+@app.get("/tasks")
+def list_tasks(user=Depends(current_user)):
+    return store.list(user, "task")
+
+
+@app.post("/tasks", status_code=201)
+def create_task(data: TaskCreate, user=Depends(current_user)):
+    space = service.space(user, data.space_id)
+    now = utc_now()
+    requirements, engine = (data.requirements, "manual") if data.requirements else reason_with_strands(data.message, now.astimezone(ZoneInfo(space["profile"]["timezone"])))
+    if requirements.deadline and requirements.deadline.tzinfo is None:
+        requirements.deadline = requirements.deadline.replace(tzinfo=ZoneInfo(space["profile"]["timezone"]))
+    task = store.put(user, "task", {"id": str(uuid4()), "space_id": data.space_id, "message": data.message,
+        "requirements": requirements.model_dump(mode="json"), "status": "CREATED", "engine": engine,
+        "next_check": now.isoformat(), "recommendation": None, "created_at": now.isoformat()})
+    try:
+        return service.enqueue(user, task["id"]) or task
+    except WeatherUnavailable:
+        return task
+
+
+@app.get("/tasks/{key}")
+def get_task(key: str, user=Depends(current_user)):
+    task = store.get(user, "task", key)
+    if not task:
+        raise KeyError("Task not found")
+    return task
+
+
+class TaskUpdate(BaseModel):
+    status: Literal["IN_PROGRESS", "COMPLETED", "CANCELLED", "POSTPONED", "MONITORING"]
+
+
+@app.patch("/tasks/{key}")
+def update_task(key: str, data: TaskUpdate, user=Depends(current_user)):
+    task = get_task(key, user)
+    due = utc_now() + timedelta(days=1) if data.status == "POSTPONED" else utc_now()
+    return store.put(user, "task", {**task, "status": data.status, "next_check": None if data.status in {"COMPLETED", "CANCELLED"} else due.isoformat()}, task["version"])
+
+
+@app.post("/tasks/{key}/evaluate")
+def evaluate(key: str, user=Depends(current_user)):
+    task = get_task(key, user)
+    return service.enqueue(user, key) or task
+
+
+@app.get("/tasks/{key}/history")
+def history(key: str, user=Depends(current_user)):
+    get_task(key, user)
+    return store.list(user, f"history:{key}")
+
+
+@app.get("/notifications")
+def notifications(user=Depends(current_user)):
+    return store.list(user, "notification")
+
+
+class Preferences(BaseModel):
+    language: Literal["en", "hi"] = "en"
+    email_enabled: bool = False
+
+
+@app.get("/preferences")
+def get_preferences(user=Depends(current_user)):
+    return store.get(user, "preferences", "main") or Preferences().model_dump()
+
+
+@app.put("/preferences")
+def preferences(data: Preferences, user=Depends(current_user)):
+    old = store.get(user, "preferences", "main")
+    return store.put(user, "preferences", {**(old or {}), **data.model_dump(), "id": "main"}, old["version"] if old else None)
+
+
+@app.post("/demo/advance")
+def demo_advance(user=Depends(current_user)):
+    if not service.provider.sample or os.getenv("DHOOP_MODE", "local") != "local":
+        raise HTTPException(404, "Simulation is unavailable")
+    tasks = store.list(user, "task")
+    latest = max((datetime.fromisoformat(task["evaluated_at"]) for task in tasks if task.get("evaluated_at")), default=utc_now())
+    simulated = latest + timedelta(days=1)
+    return [service.evaluate(user, task["id"], simulated) for task in tasks if task["next_check"]]
