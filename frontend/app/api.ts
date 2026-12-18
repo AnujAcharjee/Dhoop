@@ -1,0 +1,138 @@
+const BASE = process.env.NEXT_PUBLIC_DHOOP_API || "http://localhost:8000";
+
+export type Sector = {
+  heading: number;
+  width: number;
+  min_elevation: number;
+  max_elevation: number;
+};
+export type Profile = {
+  name: string;
+  latitude: number;
+  longitude: number;
+  timezone: string;
+  kind: "balcony" | "rooftop" | "terrace" | "courtyard";
+  sectors: Sector[];
+  complete: boolean;
+  source: "manual" | "photo-assisted" | "observed";
+  notes: string;
+  floor_height_m?: number | null;
+};
+export type Space = { id: string; version: number; profile: Profile };
+export type Hour = {
+  start: string;
+  end: string;
+  azimuth: number;
+  elevation: number;
+  direct_seconds: number;
+  lower_seconds: number;
+  upper_seconds: number;
+  direct_wm2: number;
+  diffuse_wm2: number | null;
+  score: number;
+  intensity: string;
+  geometry: string;
+  weather: {
+    temperature: number;
+    humidity: number;
+    precipitation_probability: number;
+    cloud_cover: number;
+    visibility: number;
+    wind: number;
+    aqi: number | null;
+  };
+};
+export type Day = {
+  date: string;
+  sunshine_hours: number;
+  lower_hours: number;
+  upper_hours: number;
+  max_score: number;
+  sunrise: string | null;
+  sunset: string | null;
+  daylight_hours: number | null;
+};
+export type Forecast = {
+  space: Space;
+  source: string;
+  retrieved_at: string;
+  hours: Hour[];
+  days: Day[];
+};
+export type Window = {
+  start: string;
+  end: string;
+  sunshine_hours: number;
+  lower_hours: number;
+  upper_hours: number;
+  score: number;
+  reason: string;
+};
+export type Task = {
+  id: string;
+  space_id: string;
+  message: string;
+  status: string;
+  recommendation: Window | null;
+  reason?: string;
+  agent_explanation?: string;
+  engine: string;
+  evaluated_at?: string;
+  next_check: string | null;
+};
+export type History = {
+  id: string;
+  status: string;
+  reason: string;
+  at: string;
+  steps: string[];
+};
+export type Photo = {
+  description: string;
+  obstacles: string[];
+  visible_sky: string;
+  questions: string[];
+  suggested_sectors: Sector[];
+};
+
+export async function request<T>(
+  path: string,
+  options?: RequestInit,
+): Promise<T> {
+  const headers = new Headers(options?.headers);
+  if (!(options?.body instanceof FormData) && options?.body)
+    headers.set("Content-Type", "application/json");
+  const token =
+    typeof window !== "undefined"
+      ? sessionStorage.getItem("dhoop_access_token")
+      : null;
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  const response = await fetch(`${BASE}${path}`, {
+    ...options,
+    headers,
+    cache: "no-store",
+  });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(
+      typeof error.detail === "string"
+        ? error.detail
+        : `Request failed (${response.status})`,
+    );
+  }
+  return response.status === 204 ? (undefined as T) : response.json();
+}
+
+export const clock = (stamp: string, timezone = "Asia/Kolkata") =>
+  new Intl.DateTimeFormat("en-IN", {
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: timezone,
+  }).format(new Date(stamp));
+export const dateLabel = (date: string) =>
+  new Intl.DateTimeFormat("en-IN", {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    timeZone: "UTC",
+  }).format(new Date(`${date}T00:00:00Z`));
