@@ -27,7 +27,18 @@ class DhoopService:
             raise KeyError("Space not found")
         return record
 
+    def now(self, owner):
+        if self.provider.sample:
+            clock = self.store.get(owner, "demo_clock", "main")
+            if clock:
+                return datetime.fromisoformat(clock["now"])
+            configured = os.getenv("DHOOP_DEMO_START")
+            if configured:
+                return datetime.fromisoformat(configured).astimezone(timezone.utc)
+        return utc_now()
+
     def forecast(self, owner, key, now=None):
+        now = now or self.now(owner)
         space = self.space(owner, key)
         profile = ExposureProfile.model_validate(space["profile"])
         weather, retrieved, source = self.provider.get(profile, now)
@@ -61,7 +72,7 @@ class DhoopService:
         return result
 
     def evaluate(self, owner, task_id, now=None, expected_version=None):
-        now = now or utc_now()
+        now = now or self.now(owner)
         task = self.store.get(owner, "task", task_id)
         if not task:
             raise KeyError("Task not found")
@@ -145,6 +156,8 @@ class DhoopService:
         return self.evaluate(owner, task_id)
 
     def run_due(self, now=None):
+        if self.provider.sample and not os.getenv("DHOOP_QUEUE_URL"):
+            return
         now = now or utc_now()
         for owner, task in self.store.due(now):
             try:

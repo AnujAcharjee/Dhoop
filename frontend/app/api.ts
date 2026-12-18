@@ -68,6 +68,18 @@ export type Window = {
   score: number;
   reason: string;
 };
+export type Requirements = {
+  activity: string;
+  duration_hours: number;
+  minimum_sun_hours: number;
+  earliest_hour: number;
+  latest_hour: number;
+  deadline: string | null;
+  not_before: string | null;
+  minimum_intensity: number;
+  max_rain_probability: number;
+  repeat_daily: boolean;
+};
 export type Task = {
   id: string;
   space_id: string;
@@ -77,6 +89,7 @@ export type Task = {
   reason?: string;
   agent_explanation?: string;
   engine: string;
+  requirements: Requirements;
   evaluated_at?: string;
   next_check: string | null;
 };

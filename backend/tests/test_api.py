@@ -27,6 +27,10 @@ def test_space_task_and_history(tmp_path, monkeypatch):
         task = task.json()
         assert task["status"] in {"MONITORING", "RECOMMENDED"}
         assert client.get(f"/tasks/{task['id']}/history").json()
+        previous_date = forecast["days"][0]["date"]
+        assert client.post("/demo/advance").status_code == 200
+        assert client.get(f"/spaces/{key}/forecast").json()["days"][0]["date"] > previous_date
+        assert len(client.get(f"/tasks/{task['id']}/history").json()) == 2
         assert not store.get("another-user", "space", key)
         assert client.patch(f"/tasks/{task['id']}", json={"status": "COMPLETED"}).json()["status"] == "COMPLETED"
         assert not store.due(datetime.now(timezone.utc))

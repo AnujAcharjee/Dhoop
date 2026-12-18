@@ -33,6 +33,7 @@ import {
   type Hour,
   type Photo,
   type Profile,
+  type Requirements,
   type Space,
   type Task,
 } from "./api";
@@ -792,7 +793,10 @@ function SignIn() {
         if (sessionStorage.getItem("dhoop_access_token")) {
           sessionStorage.removeItem("dhoop_access_token");
           setSignedIn(false);
-          const params = new URLSearchParams({client_id:client,logout_uri:window.location.origin});
+          const params = new URLSearchParams({
+            client_id: client,
+            logout_uri: window.location.origin,
+          });
           window.location.assign(`${domain}/logout?${params}`);
         } else void signIn();
       }}
@@ -802,7 +806,176 @@ function SignIn() {
   );
 }
 
+function TaskEditor({
+  task,
+  onSave,
+  onClose,
+}: {
+  task: Task;
+  onSave: (requirements: Requirements) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [requirements, setRequirements] = useState({ ...task.requirements });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      await onSave(requirements);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <div className="overlay" onClick={onClose}>
+      <section
+        className="editor"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Activity requirements"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="editor-heading">
+          <div>
+            <p className="eyebrow">YOUR ACTIVITY</p>
+            <h2>Adjust requirements</h2>
+            <p>{task.message}</p>
+          </div>
+          <button className="icon-button" aria-label="Close" onClick={onClose}>
+            <X size={20} />
+          </button>
+        </div>
+        <form className="editor-form" onSubmit={save}>
+          <div className="form-grid">
+            <label>
+              Activity duration (hours)
+              <input
+                type="number"
+                min="0.5"
+                max="12"
+                step="0.5"
+                value={requirements.duration_hours}
+                onChange={(e) =>
+                  setRequirements((p) => ({
+                    ...p,
+                    duration_hours: Number(e.target.value),
+                  }))
+                }
+              />
+            </label>
+            <label>
+              Minimum direct sun (hours)
+              <input
+                type="number"
+                min="0"
+                max="12"
+                step="0.5"
+                value={requirements.minimum_sun_hours}
+                onChange={(e) =>
+                  setRequirements((p) => ({
+                    ...p,
+                    minimum_sun_hours: Number(e.target.value),
+                  }))
+                }
+              />
+            </label>
+          </div>
+          <div className="form-grid">
+            <label>
+              Earliest hour (24h)
+              <input
+                type="number"
+                min="0"
+                max="23"
+                value={requirements.earliest_hour}
+                onChange={(e) =>
+                  setRequirements((p) => ({
+                    ...p,
+                    earliest_hour: Number(e.target.value),
+                  }))
+                }
+              />
+            </label>
+            <label>
+              Latest hour (24h)
+              <input
+                type="number"
+                min="1"
+                max="24"
+                value={requirements.latest_hour}
+                onChange={(e) =>
+                  setRequirements((p) => ({
+                    ...p,
+                    latest_hour: Number(e.target.value),
+                  }))
+                }
+              />
+            </label>
+          </div>
+          <label>
+            Deadline date
+            <input
+              type="date"
+              value={requirements.deadline?.slice(0, 10) || ""}
+              onChange={(e) =>
+                setRequirements((p) => ({
+                  ...p,
+                  deadline: e.target.value
+                    ? `${e.target.value}T23:59:59`
+                    : null,
+                }))
+              }
+            />
+          </label>
+          <label>
+            Maximum rain probability (%)
+            <input
+              type="number"
+              min="0"
+              max="100"
+              value={requirements.max_rain_probability}
+              onChange={(e) =>
+                setRequirements((p) => ({
+                  ...p,
+                  max_rain_probability: Number(e.target.value),
+                }))
+              }
+            />
+          </label>
+          <label className="check-label">
+            <input
+              type="checkbox"
+              checked={requirements.repeat_daily}
+              onChange={(e) =>
+                setRequirements((p) => ({
+                  ...p,
+                  repeat_daily: e.target.checked,
+                }))
+              }
+            />{" "}
+            Repeat daily
+          </label>
+          {error && (
+            <p role="alert" className="error">
+              {error}
+            </p>
+          )}
+          <button className="primary" disabled={busy} type="submit">
+            {busy ? "Saving…" : "Save and re-evaluate"}
+            <ArrowRight size={17} />
+          </button>
+        </form>
+      </section>
+    </div>
+  );
+}
+
 export default function Dhoop() {
+  const [editingTask, setEditingTask] = useState<Task | null>(null);
   const [spaces, setSpaces] = useState<Space[]>([]),
     [spaceId, setSpaceId] = useState("");
   const [forecast, setForecast] = useState<Forecast | null>(null),
@@ -1013,6 +1186,7 @@ export default function Dhoop() {
     try {
       await request("/demo/advance", { method: "POST" });
       await refresh();
+      await loadForecast(spaceId);
       if (activeHistory) await inspectTask(activeHistory);
     } catch (e) {
       setError((e as Error).message);
@@ -1056,7 +1230,7 @@ export default function Dhoop() {
         </div>
         <p>
           {task.recommendation
-            ? `${dateLabel(localDate(task.recommendation.start, timezone))}, ${clock(task.recommendation.start, timezone)} – ${clock(task.recommendation.end, timezone)}`
+            ? `${dateLabel(localDate(task.recommendation.start, spaces.find((s) => s.id === task.space_id)?.profile.timezone || timezone))}, ${clock(task.recommendation.start, spaces.find((s) => s.id === task.space_id)?.profile.timezone || timezone)} – ${clock(task.recommendation.end, spaces.find((s) => s.id === task.space_id)?.profile.timezone || timezone)}`
             : task.reason || "Waiting for the first evaluation"}
         </p>
         {task.recommendation && (
@@ -1072,6 +1246,9 @@ export default function Dhoop() {
           </button>
           {!["COMPLETED", "CANCELLED", "EXPIRED"].includes(task.status) && (
             <>
+              <button onClick={() => setEditingTask(task)}>
+                Adjust requirements
+              </button>
               <button onClick={() => void updateTask(task.id, "IN_PROGRESS")}>
                 Start activity
               </button>
@@ -1291,7 +1468,8 @@ export default function Dhoop() {
                         </p>
                         {selectedDay.sunrise && selectedDay.sunset && (
                           <p className="hero-range">
-                            Sunrise {clock(selectedDay.sunrise, timezone)} · Sunset {clock(selectedDay.sunset, timezone)}
+                            Sunrise {clock(selectedDay.sunrise, timezone)} ·
+                            Sunset {clock(selectedDay.sunset, timezone)}
                           </p>
                         )}
                         <div className="hero-window">
@@ -1662,6 +1840,23 @@ export default function Dhoop() {
           space={editing}
           onSave={saveSpace}
           onClose={() => setEditor(false)}
+        />
+      )}
+      {editingTask && (
+        <TaskEditor
+          task={editingTask}
+          onClose={() => setEditingTask(null)}
+          onSave={async (requirements) => {
+            await request(`/tasks/${editingTask.id}`, {
+              method: "PATCH",
+              body: JSON.stringify({ requirements }),
+            });
+            await request(`/tasks/${editingTask.id}/evaluate`, {
+              method: "POST",
+            });
+            setEditingTask(null);
+            await refresh();
+          }}
         />
       )}
     </div>

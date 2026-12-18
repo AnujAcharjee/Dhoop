@@ -107,6 +107,8 @@ def sample_weather(profile: ExposureProfile, now: datetime) -> list[WeatherHour]
         day = (index - 1) // 24
         strength = max(0.0, sin(pi * (hour - 6) / 12)) if 6 < hour < 18 else 0.0
         clear = (0.65, 0.92, 0.36, 0.97, 0.8, 0.45, 0.88)[(start.date().toordinal() + day) % 7]
+        if day == 0 and start.date().toordinal() % 4 == 0:
+            clear = 0.36  # A deterministic same-day forecast revision for the demo.
         rain = 65 if clear < 0.4 else 5
         hours.append(WeatherHour(end=end, sunshine_seconds=3600 * clear if strength > 0.1 else 0,
             dni=round(820 * clear * strength, 2), dhi=round(90 * strength, 2),

@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from mangum import Mangum
 from pydantic import BaseModel, Field
+from dotenv import load_dotenv
 
 from backend.activities import ActivityRequirements
 from backend.agent import reason_with_strands
@@ -25,6 +26,7 @@ from backend.store import Conflict, create_store, utc_now
 from backend.weather import ForecastProvider, WeatherUnavailable
 
 
+load_dotenv()
 store = create_store()
 service = DhoopService(store, ForecastProvider(sample=os.getenv("DHOOP_WEATHER", "live") == "sample", store=store))
 
@@ -139,7 +141,7 @@ def list_tasks(user=Depends(current_user)):
 @app.post("/tasks", status_code=201)
 def create_task(data: TaskCreate, user=Depends(current_user)):
     space = service.space(user, data.space_id)
-    now = utc_now()
+    now = service.now(user)
     requirements, engine = (data.requirements, "manual") if data.requirements else reason_with_strands(data.message, now.astimezone(ZoneInfo(space["profile"]["timezone"])), store)
     if requirements.deadline and requirements.deadline.tzinfo is None:
         requirements.deadline = requirements.deadline.replace(tzinfo=ZoneInfo(space["profile"]["timezone"]))
@@ -238,6 +240,7 @@ def demo_advance(user=Depends(current_user)):
     if not service.provider.sample or os.getenv("DHOOP_MODE", "local") != "local":
         raise HTTPException(404, "Simulation is unavailable")
     tasks = store.list(user, "task")
-    latest = max((datetime.fromisoformat(task["evaluated_at"]) for task in tasks if task.get("evaluated_at")), default=utc_now())
-    simulated = latest + timedelta(days=1)
+    previous = store.get(user, "demo_clock", "main")
+    simulated = service.now(user) + timedelta(days=1)
+    store.put(user, "demo_clock", {"id": "main", "now": simulated.isoformat()}, (previous or {}).get("version"))
     return [service.evaluate(user, task["id"], simulated) for task in tasks if task["next_check"]]

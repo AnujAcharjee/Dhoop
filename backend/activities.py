@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from backend.models import SiteHour
 
@@ -17,6 +17,16 @@ class ActivityRequirements(BaseModel):
     minimum_intensity: float = Field(default=0, ge=0, le=1200)
     repeat_daily: bool = False
     max_rain_probability: float = Field(default=30, ge=0, le=100)
+
+    @model_validator(mode="after")
+    def validate_window(self):
+        if self.earliest_hour >= self.latest_hour:
+            raise ValueError("Earliest hour must precede latest hour")
+        if self.minimum_sun_hours > self.duration_hours:
+            raise ValueError("Minimum sunlight duration cannot exceed activity duration")
+        if self.not_before and self.deadline and self.not_before.tzinfo and self.deadline.tzinfo and self.not_before >= self.deadline:
+            raise ValueError("Deadline must follow the earliest activity date")
+        return self
 
 
 DEFAULTS = {

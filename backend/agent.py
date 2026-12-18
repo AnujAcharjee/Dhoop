@@ -29,27 +29,35 @@ def interpret_request(message: str, now: datetime) -> ActivityRequirements:
     text = message.lower()
     activity = "general"
     for kind, terms in {
-        "laundry": ("wash", "laundry", "blanket", "clothes"), "sitting": ("sit", "grandmother", "sunbathe"),
-        "gardening": ("plant", "garden"), "exercise": ("exercise", "walk", "run"),
-        "food_drying": ("dry food", "papad"), "picnic": ("picnic",),
+        "laundry": ("wash", "laundry", "blanket", "clothes", "कंबल", "कपड़े"), "sitting": ("sit", "grandmother", "sunbathe", "बैठ"),
+        "gardening": ("plant", "garden", "पौधे"), "exercise": ("exercise", "walk", "run", "व्यायाम"),
+        "food_drying": ("dry food", "papad", "पापड़"), "picnic": ("picnic", "पिकनिक"),
     }.items():
         if any(term in text for term in terms):
             activity = kind
             break
     defaults = default_requirements(activity)
-    duration = re.search(r"(\d+(?:\.\d+)?)\s*(?:hours?|hrs?)", text)
+    number_words = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "एक": 1, "दो": 2, "तीन": 3, "चार": 4, "पाँच": 5}
+    duration = re.search(r"(\d+(?:\.\d+)?|" + "|".join(number_words) + r")\s*(?:hours?|hrs?|घंटे|घंटा)", text)
     if duration:
-        hours = min(12, float(duration.group(1)))
+        raw = duration.group(1)
+        hours = min(12, number_words[raw] if raw in number_words else float(raw))
         defaults.minimum_sun_hours = hours
         defaults.duration_hours = max(defaults.duration_hours, hours)
-    if "tomorrow" in text:
+    if "tomorrow" in text or "कल" in text:
         defaults.not_before = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
         defaults.deadline = (now + timedelta(days=2)).replace(hour=0, minute=0, second=0, microsecond=0)
-    elif "today" in text:
+    elif "today" in text or "आज" in text:
         defaults.deadline = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     if "afternoon" in text:
         defaults.earliest_hour = 12
-    if "daily" in text or "every day" in text:
+    if "morning" in text or "सुबह" in text:
+        defaults.latest_hour = 12
+    if "strong" in text:
+        defaults.minimum_intensity = 250
+    if "this week" in text:
+        defaults.deadline = now + timedelta(days=7)
+    if "daily" in text or "every day" in text or "रोज़" in text:
         defaults.repeat_daily = True
     return defaults
 
