@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import os
 from contextlib import asynccontextmanager, suppress
@@ -7,7 +8,7 @@ from typing import Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from mangum import Mangum
@@ -15,7 +16,8 @@ from pydantic import BaseModel, Field
 
 from backend.activities import ActivityRequirements
 from backend.agent import reason_with_strands
-from backend.auth import current_user
+from backend.auth import current_user, verified_email
+from backend.budget import reserve_ai_call
 from backend.exposure import analyze_photo
 from backend.models import ExposureProfile
 from backend.service import DhoopService
@@ -24,7 +26,7 @@ from backend.weather import ForecastProvider, WeatherUnavailable
 
 
 store = create_store()
-service = DhoopService(store, ForecastProvider(sample=os.getenv("DHOOP_WEATHER", "live") == "sample"))
+service = DhoopService(store, ForecastProvider(sample=os.getenv("DHOOP_WEATHER", "live") == "sample", store=store))
 
 
 async def monitor():
@@ -110,11 +112,13 @@ def forecast(key: str, user=Depends(current_user)):
 
 
 @app.post("/exposure/analyze")
-async def exposure(image: UploadFile = File(), heading: float | None = Form(None), consent: bool = Form(False), user=Depends(current_user)):
+async def exposure(image: UploadFile = File(), heading: float | None = Form(None, ge=0, lt=360), pitch: float | None = Form(None, ge=-80, le=80), fov: float | None = Form(None, ge=20, le=120), consent: bool = Form(False), user=Depends(current_user)):
     if not consent:
         raise HTTPException(400, "Consent to image analysis is required")
+    if os.getenv("GEMINI_API_KEY") and not reserve_ai_call(store, 5000, 800):
+        raise HTTPException(429, "Today's image analysis budget is exhausted; use manual setup")
     try:
-        return await asyncio.to_thread(analyze_photo, await image.read(5_000_001), heading)
+        return await asyncio.to_thread(analyze_photo, await image.read(5_000_001), heading, pitch, fov)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except RuntimeError as exc:
@@ -136,9 +140,11 @@ def list_tasks(user=Depends(current_user)):
 def create_task(data: TaskCreate, user=Depends(current_user)):
     space = service.space(user, data.space_id)
     now = utc_now()
-    requirements, engine = (data.requirements, "manual") if data.requirements else reason_with_strands(data.message, now.astimezone(ZoneInfo(space["profile"]["timezone"])))
+    requirements, engine = (data.requirements, "manual") if data.requirements else reason_with_strands(data.message, now.astimezone(ZoneInfo(space["profile"]["timezone"])), store)
     if requirements.deadline and requirements.deadline.tzinfo is None:
         requirements.deadline = requirements.deadline.replace(tzinfo=ZoneInfo(space["profile"]["timezone"]))
+    if requirements.not_before and requirements.not_before.tzinfo is None:
+        requirements.not_before = requirements.not_before.replace(tzinfo=ZoneInfo(space["profile"]["timezone"]))
     task = store.put(user, "task", {"id": str(uuid4()), "space_id": data.space_id, "message": data.message,
         "requirements": requirements.model_dump(mode="json"), "status": "CREATED", "engine": engine,
         "next_check": now.isoformat(), "recommendation": None, "created_at": now.isoformat()})
@@ -157,14 +163,29 @@ def get_task(key: str, user=Depends(current_user)):
 
 
 class TaskUpdate(BaseModel):
-    status: Literal["IN_PROGRESS", "COMPLETED", "CANCELLED", "POSTPONED", "MONITORING"]
+    status: Literal["IN_PROGRESS", "COMPLETED", "CANCELLED", "POSTPONED", "MONITORING"] | None = None
+    requirements: ActivityRequirements | None = None
 
 
 @app.patch("/tasks/{key}")
 def update_task(key: str, data: TaskUpdate, user=Depends(current_user)):
     task = get_task(key, user)
-    due = utc_now() + timedelta(days=1) if data.status == "POSTPONED" else utc_now()
-    return store.put(user, "task", {**task, "status": data.status, "next_check": None if data.status in {"COMPLETED", "CANCELLED"} else due.isoformat()}, task["version"])
+    status = data.status or "MONITORING"
+    if data.requirements:
+        zone = ZoneInfo(service.space(user, task["space_id"])["profile"]["timezone"])
+        for field in ("deadline", "not_before"):
+            value = getattr(data.requirements, field)
+            if value and value.tzinfo is None:
+                setattr(data.requirements, field, value.replace(tzinfo=zone))
+        task.update(requirements=data.requirements.model_dump(mode="json"), recommendation=None)
+    requirements = ActivityRequirements.model_validate(task["requirements"])
+    if status == "COMPLETED" and requirements.repeat_daily:
+        status = "MONITORING"
+        task["recommendation"] = None
+        due = utc_now() + timedelta(days=1)
+    else:
+        due = utc_now() + timedelta(days=1) if status == "POSTPONED" else utc_now()
+    return store.put(user, "task", {**task, "status": status, "next_check": None if status in {"COMPLETED", "CANCELLED"} else due.isoformat()}, task["version"])
 
 
 @app.post("/tasks/{key}/evaluate")
@@ -195,9 +216,21 @@ def get_preferences(user=Depends(current_user)):
 
 
 @app.put("/preferences")
-def preferences(data: Preferences, user=Depends(current_user)):
+def preferences(data: Preferences, user=Depends(current_user), authorization: str | None = Header(None)):
     old = store.get(user, "preferences", "main")
-    return store.put(user, "preferences", {**(old or {}), **data.model_dump(), "id": "main"}, old["version"] if old else None)
+    payload = {**(old or {}), **data.model_dump(), "id": "main"}
+    if data.email_enabled and not (old or {}).get("email_enabled"):
+        if not os.getenv("DHOOP_EMAIL_TOPIC_PREFIX") or not authorization:
+            raise HTTPException(400, "Email delivery is available after signing in to the deployed application")
+        import boto3
+        email = verified_email(authorization)
+        sns = boto3.client("sns")
+        topic_name = os.environ["DHOOP_EMAIL_TOPIC_PREFIX"] + hashlib.sha256(user.encode()).hexdigest()[:32]
+        topic = sns.create_topic(Name=topic_name)["TopicArn"]
+        if not payload.get("topic_arn"):
+            sns.subscribe(TopicArn=topic, Protocol="email", Endpoint=email, ReturnSubscriptionArn=True)
+        payload["topic_arn"] = topic
+    return store.put(user, "preferences", payload, old["version"] if old else None)
 
 
 @app.post("/demo/advance")

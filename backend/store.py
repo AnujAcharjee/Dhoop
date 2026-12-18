@@ -79,6 +79,8 @@ class DynamoStore:
         version = (expected or 0) + 1
         payload = {**record, "version": version}
         item = {"pk": owner, "sk": f"{kind}#{record['id']}", "version": version, "payload": json.dumps(payload)}
+        if record.get("expires_at"):
+            item["expires_at"] = record["expires_at"]
         if kind == "task" and record.get("next_check"):
             item.update({"due_pk": "ACTIVE", "due_sk": record["next_check"]})
         condition = {"ConditionExpression": "attribute_not_exists(pk)"} if expected is None else {"ConditionExpression": "#v = :old", "ExpressionAttributeNames": {"#v": "version"}, "ExpressionAttributeValues": {":old": expected}}

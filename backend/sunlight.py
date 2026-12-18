@@ -1,5 +1,5 @@
 from datetime import timedelta
-from math import radians, sin
+from math import cos, radians, sin
 
 from astral import Observer
 from astral.sun import azimuth, elevation
@@ -38,8 +38,8 @@ def estimate_hour(profile: ExposureProfile, weather: WeatherHour) -> SiteHour:
     # An isotropic-sky approximation for confirmed open sectors only; unknown sky stays unknown.
     sky_fraction = None
     if profile.complete:
-        rays = [sky_visibility(profile, float(a), float(e)) for a in range(0, 360, 10) for e in range(5, 90, 10)]
-        sky_fraction = sum(value is True for value in rays) / len(rays)
+        rays = [(sky_visibility(profile, float(a), float(e)), sin(radians(e)) * cos(radians(e))) for a in range(0, 360, 10) for e in range(5, 90, 10)]
+        sky_fraction = sum(weight for visible, weight in rays if visible is True) / sum(weight for _, weight in rays)
     diffuse = weather.dhi * sky_fraction if sky_fraction is not None else None
     score = round(min(100, 70 * expected / 3600 + 30 * min(direct / 300, 1)))
     intensity = next(label for ceiling, label in ((25, "Very low"), (100, "Low"), (250, "Moderate"), (450, "Strong"), (float("inf"), "Very strong")) if direct < ceiling)

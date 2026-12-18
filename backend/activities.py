@@ -13,6 +13,9 @@ class ActivityRequirements(BaseModel):
     earliest_hour: int = Field(default=6, ge=0, le=23)
     latest_hour: int = Field(default=20, ge=1, le=24)
     deadline: datetime | None = None
+    not_before: datetime | None = None
+    minimum_intensity: float = Field(default=0, ge=0, le=1200)
+    repeat_daily: bool = False
     max_rain_probability: float = Field(default=30, ge=0, le=100)
 
 
@@ -47,7 +50,7 @@ def evaluate_windows(forecast: list[SiteHour], requirements: ActivityRequirement
     _, _, max_humidity, max_wind = DEFAULTS[requirements.activity]
     windows = []
     for index, first in enumerate(forecast):
-        if first.start < now or first.start.hour < requirements.earliest_hour:
+        if first.start < now or first.start.hour < requirements.earliest_hour or (requirements.not_before and first.start < requirements.not_before):
             continue
         interval = []
         for hour in forecast[index:]:
@@ -69,6 +72,8 @@ def evaluate_windows(forecast: list[SiteHour], requirements: ActivityRequirement
         reasons = []
         if sun < requirements.minimum_sun_hours:
             reasons.append("insufficient expected direct sunlight")
+        if requirements.minimum_intensity and max(hour.direct_wm2 for hour in interval) < requirements.minimum_intensity:
+            reasons.append("insufficient sunlight intensity")
         if max(hour.weather.precipitation_probability for hour in interval) > requirements.max_rain_probability:
             reasons.append("rain risk exceeds preference")
         if max(hour.weather.humidity for hour in interval) > max_humidity:

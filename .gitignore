@@ -11,3 +11,5 @@ node_modules/
 out/
 *.tsbuildinfo
 .aws-sam/
+.playwright-cli/
+infrastructure/.build/

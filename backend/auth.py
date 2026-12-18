@@ -20,3 +20,17 @@ def current_user(authorization: str | None = Header(default=None)) -> str:
         return claims["sub"]
     except (jwt.PyJWTError, ValueError) as exc:
         raise HTTPException(status_code=401, detail="Invalid authentication token") from exc
+
+
+def verified_email(authorization: str) -> str:
+    import boto3
+    from botocore.exceptions import ClientError
+
+    try:
+        result = boto3.client("cognito-idp").get_user(AccessToken=authorization.removeprefix("Bearer "))
+        attributes = {attribute["Name"]: attribute["Value"] for attribute in result["UserAttributes"]}
+    except ClientError as exc:
+        raise HTTPException(400, "Could not retrieve the verified email address") from exc
+    if attributes.get("email_verified") != "true" or not attributes.get("email"):
+        raise HTTPException(400, "Verify your account email first")
+    return attributes["email"]

@@ -8,7 +8,7 @@ def handler(event, context):
     for record in event.get("Records", []):
         body = json.loads(record["body"])
         try:
-            service.evaluate(body["owner"], body["task_id"])
+            service.evaluate(body["owner"], body["task_id"], expected_version=body.get("version"))
         except Conflict:
             continue
     return {"status": "ok"}

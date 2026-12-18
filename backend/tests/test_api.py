@@ -6,6 +6,7 @@ from backend import main
 from backend.service import DhoopService
 from backend.store import SQLiteStore
 from backend.weather import ForecastProvider
+from backend.budget import reserve_ai_call
 
 
 def test_space_task_and_history(tmp_path, monkeypatch):
@@ -29,3 +30,13 @@ def test_space_task_and_history(tmp_path, monkeypatch):
         assert not store.get("another-user", "space", key)
         assert client.patch(f"/tasks/{task['id']}", json={"status": "COMPLETED"}).json()["status"] == "COMPLETED"
         assert not store.due(datetime.now(timezone.utc))
+
+
+def test_budget_and_duplicate_evaluation(tmp_path, monkeypatch):
+    store = SQLiteStore(str(tmp_path / "quota.sqlite3"))
+    monkeypatch.setenv("DHOOP_AI_DAILY_CALLS", "1")
+    assert reserve_ai_call(store)
+    assert not reserve_ai_call(store)
+    service = DhoopService(store, ForecastProvider(sample=True))
+    store.put("user", "task", {"id":"task", "status":"COMPLETED", "next_check":None})
+    assert service.evaluate("user", "task", expected_version=0)["version"] == 1

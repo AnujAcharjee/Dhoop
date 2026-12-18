@@ -1,10 +1,12 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
 from math import sin, pi
 from zoneinfo import ZoneInfo
 
 import httpx
 
 from backend.models import ExposureProfile, WeatherHour
+from backend.store import Conflict
 
 
 FIELDS = {
@@ -30,9 +32,10 @@ class WeatherUnavailable(RuntimeError):
 
 
 class ForecastProvider:
-    def __init__(self, sample: bool = False):
+    def __init__(self, sample: bool = False, store=None):
         self.sample = sample
         self.cache: dict = {}
+        self.store = store
 
     def get(self, profile: ExposureProfile, now: datetime | None = None):
         now = now or datetime.now(timezone.utc)
@@ -42,11 +45,17 @@ class ForecastProvider:
         cached = self.cache.get(key)
         if cached and now - cached[1] < timedelta(minutes=30):
             return cached
+        cache_id = hashlib.sha256(repr(key).encode()).hexdigest()
+        persisted = self.store.get("__weather__", "forecast", cache_id) if self.store else None
+        if persisted and now - datetime.fromisoformat(persisted["retrieved_at"]) < timedelta(minutes=30):
+            result = ([WeatherHour.model_validate(value) for value in persisted["hours"]], datetime.fromisoformat(persisted["retrieved_at"]), "open-meteo")
+            self.cache[key] = result
+            return result
         try:
             with httpx.Client(timeout=10, transport=httpx.HTTPTransport(retries=1)) as client:
                 response = client.get("https://api.open-meteo.com/v1/forecast", params={
                     "latitude": key[0], "longitude": key[1], "timezone": profile.timezone,
-                    "hourly": ",".join(FIELDS.values()), "forecast_days": 7,
+                    "hourly": ",".join(FIELDS.values()), "forecast_days": 8,
                 })
                 response.raise_for_status()
                 data = response.json()["hourly"]
@@ -63,11 +72,15 @@ class ForecastProvider:
                     pass
             zone = ZoneInfo(profile.timezone)
             hours = []
+            first_day = datetime.fromisoformat(data["time"][0]).replace(tzinfo=zone)
             for index, stamp in enumerate(data["time"]):
+                end = datetime.fromisoformat(stamp).replace(tzinfo=zone)
+                if not first_day < end <= first_day + timedelta(days=7):
+                    continue
                 values = {name: data[field][index] for name, field in FIELDS.items()}
                 if any(value is None for value in values.values()):
                     continue
-                hours.append(WeatherHour(end=datetime.fromisoformat(stamp).replace(tzinfo=zone), aqi=air.get(stamp), **values))
+                hours.append(WeatherHour(end=end, aqi=air.get(stamp), **values))
             if not hours:
                 raise WeatherUnavailable("Forecast contains no usable hours")
         except (httpx.HTTPError, ValueError, KeyError, IndexError) as exc:
@@ -76,6 +89,11 @@ class ForecastProvider:
         if len(self.cache) >= 256:
             self.cache.pop(next(iter(self.cache)))
         self.cache[key] = result
+        if self.store:
+            try:
+                self.store.put("__weather__", "forecast", {"id":cache_id,"retrieved_at":now.isoformat(),"hours":[hour.model_dump(mode="json") for hour in hours],"expires_at":int((now+timedelta(hours=1)).timestamp())}, (persisted or {}).get("version"))
+            except Conflict:
+                pass
         return result
 
 

@@ -4,7 +4,11 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from astral import Observer
+from astral.sun import sun
+
 from backend.activities import ActivityRequirements, evaluate_windows
+from backend.agent import explain_plan
 from backend.models import ExposureProfile
 from backend.store import Conflict, utc_now
 from backend.sunlight import calculate_forecast
@@ -15,6 +19,7 @@ class DhoopService:
     def __init__(self, store, provider: ForecastProvider):
         self.store = store
         self.provider = provider
+        self.forecast_cache = {}
 
     def space(self, owner, key):
         record = self.store.get(owner, "space", key)
@@ -26,6 +31,10 @@ class DhoopService:
         space = self.space(owner, key)
         profile = ExposureProfile.model_validate(space["profile"])
         weather, retrieved, source = self.provider.get(profile, now)
+        cache_key = (owner, key, space["version"], retrieved.isoformat(), source)
+        cached = self.forecast_cache.get(cache_key)
+        if cached:
+            return cached
         hours = calculate_forecast(profile, weather)
         days = {}
         for hour in hours:
@@ -38,13 +47,26 @@ class DhoopService:
         for day in days.values():
             for name in ("sunshine_hours", "lower_hours", "upper_hours"):
                 day[name] = round(day[name], 2)
-        return {"space": space, "source": source, "retrieved_at": retrieved.isoformat(), "hours": hours, "days": list(days.values())}
+            try:
+                daylight = sun(Observer(profile.latitude, profile.longitude), date=datetime.fromisoformat(day["date"]).date(), tzinfo=ZoneInfo(profile.timezone))
+                day["sunrise"] = daylight["sunrise"].isoformat()
+                day["sunset"] = daylight["sunset"].isoformat()
+                day["daylight_hours"] = round((daylight["sunset"] - daylight["sunrise"]).total_seconds() / 3600, 2)
+            except ValueError:
+                day.update(sunrise=None, sunset=None, daylight_hours=None)
+        result = {"space": space, "source": source, "retrieved_at": retrieved.isoformat(), "hours": hours, "days": list(days.values())}
+        if len(self.forecast_cache) >= 64:
+            self.forecast_cache.pop(next(iter(self.forecast_cache)))
+        self.forecast_cache[cache_key] = result
+        return result
 
-    def evaluate(self, owner, task_id, now=None):
+    def evaluate(self, owner, task_id, now=None, expected_version=None):
         now = now or utc_now()
         task = self.store.get(owner, "task", task_id)
         if not task:
             raise KeyError("Task not found")
+        if expected_version is not None and task["version"] != expected_version:
+            return task
         if task["status"] in {"COMPLETED", "CANCELLED", "EXPIRED"}:
             return task
         requirements = ActivityRequirements.model_validate(task["requirements"])
@@ -55,8 +77,23 @@ class DhoopService:
         windows = evaluate_windows(data["hours"], requirements, now)
         best = next((window for window in windows if window.meets_requirements), None)
         previous = task.get("recommendation")
+        ongoing = None
+        ongoing_risk = False
+        if previous and datetime.fromisoformat(previous["start"]) <= now < datetime.fromisoformat(previous["end"]):
+            end = datetime.fromisoformat(previous["end"])
+            remaining = [hour for hour in data["hours"] if hour.end > now and hour.start < end]
+            if remaining and any(hour.weather.precipitation_probability > requirements.max_rain_probability for hour in remaining):
+                ongoing = "Rain risk increased during the suggested activity; consider moving items under cover or postponing."
+                ongoing_risk = True
+                best = None
+            elif remaining:
+                ongoing = "Current activity window remains suitable for monitoring."
         if requirements.deadline and now >= requirements.deadline:
             status, next_check, reason = "EXPIRED", None, "Activity deadline elapsed"
+        elif ongoing_risk:
+            status, next_check, reason = "MONITORING", min(tomorrow, now + timedelta(hours=1)), ongoing
+        elif ongoing:
+            status, next_check, reason = task["status"], min(tomorrow, now + timedelta(minutes=30)), ongoing
         elif best:
             status = "RECOMMENDED"
             next_check = min(tomorrow, max(now + timedelta(minutes=15), best.start.astimezone(timezone.utc) - timedelta(hours=1)))
@@ -66,14 +103,20 @@ class DhoopService:
             reason = windows[0].reason if windows else "No suitable window within the forecast and requested timing"
         if next_check and requirements.deadline:
             next_check = min(next_check, requirements.deadline.astimezone(timezone.utc))
-        recommendation = best.model_dump(mode="json") if best else None
+        recommendation = previous if ongoing and not ongoing_risk and status != "EXPIRED" else best.model_dump(mode="json") if best and status != "EXPIRED" else None
         new = {**task, "status": status, "recommendation": recommendation, "reason": reason,
                "next_check": next_check.isoformat() if next_check else None, "evaluated_at": now.isoformat(), "source": data["source"]}
+        changed = (previous or {}).get("start") != (recommendation or {}).get("start")
+        if (task["status"] == "CREATED" or changed) and task.get("engine") == "strands-gemini":
+            explanation = explain_plan(new, data["space"]["profile"], windows, self.store)
+            if explanation:
+                new["agent_explanation"] = explanation
+        elif changed:
+            new.pop("agent_explanation", None)
         saved = self.store.put(owner, "task", new, expected=task["version"])
         self.store.put(owner, f"history:{task_id}", {"id": now.isoformat() + "-" + str(saved["version"]), "status": status, "reason": reason,
             "at": now.isoformat(), "recommendation": recommendation, "source": data["source"],
             "steps": ["Retrieved latest forecast", "Evaluated the selected space's sunlight", "Compared activity windows", reason]})
-        changed = (previous or {}).get("start") != (recommendation or {}).get("start")
         if changed and (recommendation or previous):
             self.notify(owner, saved, now)
         return saved
@@ -94,7 +137,10 @@ class DhoopService:
         queue = os.getenv("DHOOP_QUEUE_URL")
         if queue:
             import boto3
-            boto3.client("sqs").send_message(QueueUrl=queue, MessageBody=json.dumps({"owner": owner, "task_id": task_id}))
+            task = self.store.get(owner, "task", task_id)
+            if not task:
+                raise KeyError("Task not found")
+            boto3.client("sqs").send_message(QueueUrl=queue, MessageBody=json.dumps({"owner": owner, "task_id": task_id, "version": task["version"]}))
             return None
         return self.evaluate(owner, task_id)
 

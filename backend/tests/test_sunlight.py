@@ -2,6 +2,8 @@ from datetime import datetime, timezone
 
 from backend.activities import ActivityRequirements, evaluate_windows
 from backend.models import ExposureProfile, SkySector
+from backend.exposure import SkyColumn, project_sky
+from backend.agent import interpret_request
 from backend.sunlight import calculate_forecast, sky_visibility
 from backend.weather import sample_weather
 
@@ -46,3 +48,19 @@ def test_windows_respect_deadline():
     windows = evaluate_windows(results, ActivityRequirements(deadline=deadline), now)
     assert windows
     assert all(window.end <= deadline and window.start >= now for window in windows)
+
+
+def test_calibrated_photo_sky_sector():
+    sectors = project_sky([SkyColumn(x=0.5, top=0, bottom=0.5)], heading=180, pitch=0, fov=70, aspect=1.5)
+    assert len(sectors) == 1
+    assert sectors[0].heading == 180
+    assert sectors[0].min_elevation == 0
+    assert sectors[0].max_elevation > 0
+
+
+def test_tomorrow_request_has_date_bounds():
+    now = datetime(2026, 12, 19, 8, tzinfo=timezone.utc)
+    requirements = interpret_request("Find two hours of sun tomorrow afternoon", now)
+    assert requirements.not_before.date().day == 20
+    assert requirements.deadline.date().day == 21
+    assert requirements.earliest_hour == 12
