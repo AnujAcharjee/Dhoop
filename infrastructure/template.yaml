@@ -1,0 +1,204 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Dhoop API, household exposure profiles and autonomous task monitoring
+Parameters:
+  FrontendOrigin:
+    Type: String
+    Description: HTTPS Amplify frontend origin without a trailing slash
+  CognitoDomainPrefix:
+    Type: String
+    Description: Globally unique Cognito hosted UI domain prefix
+  GeminiSecretArn:
+    Type: String
+    Default: ''
+    Description: Optional Secrets Manager ARN containing the Gemini API key as a raw secret string
+  GeminiModel:
+    Type: String
+    Default: gemini-3.1-flash-lite
+Conditions:
+  HasGeminiKey: !Not [!Equals [!Ref GeminiSecretArn, '']]
+Globals:
+  Function:
+    Runtime: python3.13
+    MemorySize: 512
+    Timeout: 60
+    Architectures: [x86_64]
+    Environment:
+      Variables:
+        DHOOP_MODE: cloud
+        DHOOP_WEATHER: live
+        DHOOP_TABLE: !Ref DhoopTable
+        DHOOP_QUEUE_URL: !Ref EvaluationQueue
+        COGNITO_ISSUER: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'
+        COGNITO_CLIENT_ID: !Ref UserPoolClient
+        DHOOP_ORIGINS: !Ref FrontendOrigin
+        GEMINI_MODEL: !Ref GeminiModel
+        DHOOP_AI_DAILY_CALLS: '200'
+        DHOOP_AI_DAILY_MICRO_USD: '1000000'
+        DHOOP_EMAIL_TOPIC_PREFIX: !Sub '${AWS::StackName}-email-'
+Resources:
+  DhoopTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+        - {AttributeName: due_pk, AttributeType: S}
+        - {AttributeName: due_sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      GlobalSecondaryIndexes:
+        - IndexName: DueIndex
+          KeySchema:
+            - {AttributeName: due_pk, KeyType: HASH}
+            - {AttributeName: due_sk, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+      TimeToLiveSpecification: {AttributeName: expires_at, Enabled: true}
+      SSESpecification: {SSEEnabled: true}
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+  EvaluationQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 360
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 5
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${AWS::StackName}-users'
+      AutoVerifiedAttributes: [email]
+      UsernameAttributes: [email]
+      Policies:
+        PasswordPolicy: {MinimumLength: 8, RequireUppercase: true, RequireLowercase: true, RequireNumbers: true, RequireSymbols: false}
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - {Name: verified_email, Priority: 1}
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      SupportedIdentityProviders: [COGNITO]
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [openid, email, profile, aws.cognito.signin.user.admin]
+      CallbackURLs: [!Ref FrontendOrigin, 'http://localhost:3000']
+      LogoutURLs: [!Ref FrontendOrigin, 'http://localhost:3000']
+      PreventUserExistenceErrors: ENABLED
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref CognitoDomainPrefix
+      UserPoolId: !Ref UserPool
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: [!Ref FrontendOrigin, 'http://localhost:3000']
+        AllowMethods: [GET, POST, PUT, PATCH, DELETE, OPTIONS]
+        AllowHeaders: [Authorization, Content-Type]
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 20
+      Auth:
+        DefaultAuthorizer: CognitoJwt
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: '$request.header.Authorization'
+            JwtConfiguration:
+              issuer: !Sub 'https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}'
+              audience: [!Ref UserPoolClient]
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .build/
+      Handler: backend.main.handler
+      Environment:
+        Variables:
+          GEMINI_API_KEY: !If [HasGeminiKey, !Sub '{{resolve:secretsmanager:${GeminiSecretArn}:SecretString}}', '']
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref DhoopTable}
+        - SQSSendMessagePolicy: {QueueName: !GetAtt EvaluationQueue.QueueName}
+        - Statement:
+            - Effect: Allow
+              Action: [sns:CreateTopic, sns:Subscribe, sns:Unsubscribe, sns:GetSubscriptionAttributes]
+              Resource: !Sub 'arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:${AWS::StackName}-email-*'
+      Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /health
+            Method: GET
+            Auth: {Authorizer: NONE}
+        Default:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: '/{proxy+}', Method: ANY}
+  WorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .build/
+      Handler: backend.worker.handler
+      Environment:
+        Variables:
+          GEMINI_API_KEY: !If [HasGeminiKey, !Sub '{{resolve:secretsmanager:${GeminiSecretArn}:SecretString}}', '']
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref DhoopTable}
+        - SQSPollerPolicy: {QueueName: !GetAtt EvaluationQueue.QueueName}
+        - Statement:
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Sub 'arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:${AWS::StackName}-email-*'
+      Events:
+        Evaluate:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt EvaluationQueue.Arn
+            BatchSize: 1
+  SchedulerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: .build/
+      Handler: backend.worker.schedule
+      Timeout: 30
+      Policies:
+        - DynamoDBReadPolicy: {TableName: !Ref DhoopTable}
+        - SQSSendMessagePolicy: {QueueName: !GetAtt EvaluationQueue.QueueName}
+      Events:
+        DueTasks:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(15 minutes)
+            FlexibleTimeWindow: {Mode: 'OFF'}
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ApiFunction}'
+      RetentionInDays: 14
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${WorkerFunction}'
+      RetentionInDays: 14
+  SchedulerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${SchedulerFunction}'
+      RetentionInDays: 14
+Outputs:
+  ApiUrl:
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
+  CognitoDomain:
+    Value: !Sub 'https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com'
+  CognitoClientId:
+    Value: !Ref UserPoolClient
+  UserPoolId:
+    Value: !Ref UserPool
