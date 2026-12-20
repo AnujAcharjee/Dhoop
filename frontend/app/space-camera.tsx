@@ -14,16 +14,28 @@ import {
 import type { PhotoGeometry } from "./api";
 
 const targets = ["North", "East", "South", "West"];
+const HEADING_ENTER_DEG = 30;
+const HEADING_EXIT_DEG = 40;
+const PITCH_MIN_ENTER = -15;
+const PITCH_MAX_ENTER = 60;
+const PITCH_MIN_EXIT = -25;
+const PITCH_MAX_EXIT = 70;
+const ALIGN_HOLD_MS = 1200;
+const SMOOTHING_ALPHA = 0.2;
 type Reading = Pick<PhotoGeometry, "heading" | "pitch">;
 type ScanMode = "guided" | "manual" | "upload";
 export type CapturedView = { image: Blob; geometry: PhotoGeometry };
+
+function angleDiff(from: number, to: number): number {
+  return ((to - from + 540) % 360) - 180;
+}
 
 function readOrientation(event: DeviceOrientationEvent): Reading | null {
   const compass = event as DeviceOrientationEvent & {
     webkitCompassHeading?: number;
     webkitCompassAccuracy?: number;
   };
-  if (event.beta === null || event.gamma === null || Math.abs(event.gamma) > 20)
+  if (event.beta === null || event.gamma === null || Math.abs(event.gamma) > 35)
     return null;
   const pitch = event.beta - 90;
   if (pitch < -80 || pitch > 80) return null;
@@ -34,12 +46,12 @@ function readOrientation(event: DeviceOrientationEvent): Reading | null {
     heading >= 0 &&
     compass.webkitCompassAccuracy !== -1
   ) {
-    return { heading: Math.round(heading) % 360, pitch: Math.round(pitch) };
+    return { heading: ((heading % 360) + 360) % 360, pitch };
   }
   if (!event.absolute || event.alpha === null) return null;
   return {
-    heading: Math.round((360 - event.alpha) % 360) % 360,
-    pitch: Math.round(pitch),
+    heading: (((360 - event.alpha) % 360) + 360) % 360,
+    pitch,
   };
 }
 
@@ -78,6 +90,9 @@ export function SpaceCamera({
   const stopSensor = useRef<(() => void) | null>(null);
   const active = useRef(true);
   const cameraAttempt = useRef(0);
+  const smoothed = useRef<Reading | null>(null);
+  const alignedRef = useRef(false);
+  const lastAlignedAt = useRef(0);
   const [views, setViews] = useState<CapturedView[]>([]);
   const [mode, setMode] = useState<ScanMode>("guided");
   const [consent, setConsent] = useState(false);
@@ -85,6 +100,7 @@ export function SpaceCamera({
   const [starting, setStarting] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [reading, setReading] = useState<Reading | null>(null);
+  const [holdReady, setHoldReady] = useState(false);
   const [manual, setManual] = useState(false);
   const [sensorUnavailable, setSensorUnavailable] = useState(false);
   const [error, setError] = useState("");
@@ -112,6 +128,10 @@ export function SpaceCamera({
     setCameraReady(false);
     setStarting(false);
     setReading(null);
+    smoothed.current = null;
+    alignedRef.current = false;
+    lastAlignedAt.current = 0;
+    setHoldReady(false);
   }, [visible]);
 
   async function startCamera() {
@@ -120,6 +140,10 @@ export function SpaceCamera({
     setError("");
     setStarting(true);
     setReading(null);
+    smoothed.current = null;
+    alignedRef.current = false;
+    lastAlignedAt.current = 0;
+    setHoldReady(false);
     setManual(mode === "manual");
     setSensorUnavailable(false);
     stopCamera();
@@ -170,12 +194,27 @@ export function SpaceCamera({
       let received = false;
       const update = (event: DeviceOrientationEvent) => {
         if (!event.absolute && !("webkitCompassHeading" in event)) return;
-        const next = readOrientation(event);
-        setReading(next);
-        if (next) {
-          received = true;
-          setSensorUnavailable(false);
-        }
+        const raw = readOrientation(event);
+        if (!raw) return;
+        received = true;
+        setSensorUnavailable(false);
+        const prev = smoothed.current;
+        const next: Reading = prev
+          ? {
+              heading:
+                (((prev.heading +
+                  angleDiff(prev.heading, raw.heading) * SMOOTHING_ALPHA) %
+                  360) +
+                  360) %
+                360,
+              pitch: prev.pitch + (raw.pitch - prev.pitch) * SMOOTHING_ALPHA,
+            }
+          : raw;
+        smoothed.current = next;
+        setReading({
+          heading: Math.round(next.heading) % 360,
+          pitch: Math.round(next.pitch),
+        });
       };
       window.addEventListener("deviceorientationabsolute", update);
       window.addEventListener("deviceorientation", update);
@@ -201,13 +240,49 @@ export function SpaceCamera({
 
   const index = views.length;
   const target = index * 90;
-  const difference = reading
-    ? ((target - reading.heading + 540) % 360) - 180
-    : null;
-  const aligned = difference !== null && Math.abs(difference) <= 15;
-  const correctTilt =
-    reading !== null && reading.pitch >= -5 && reading.pitch <= 45;
-  const ready = cameraReady && (manual || (aligned && correctTilt));
+  const difference = reading ? angleDiff(reading.heading, target) : null;
+  const absDiff = difference !== null ? Math.abs(difference) : null;
+  const withinHeading =
+    absDiff !== null &&
+    absDiff <= (alignedRef.current ? HEADING_EXIT_DEG : HEADING_ENTER_DEG);
+  const withinTilt =
+    reading !== null &&
+    reading.pitch >=
+      (alignedRef.current ? PITCH_MIN_EXIT : PITCH_MIN_ENTER) &&
+    reading.pitch <= (alignedRef.current ? PITCH_MAX_EXIT : PITCH_MAX_ENTER);
+  const alignedNow = withinHeading && withinTilt;
+
+  useEffect(() => {
+    alignedRef.current = false;
+    lastAlignedAt.current = 0;
+    setHoldReady(false);
+  }, [index]);
+
+  useEffect(() => {
+    if (manual || !cameraReady) {
+      alignedRef.current = false;
+      setHoldReady(false);
+      return;
+    }
+    if (alignedNow) {
+      alignedRef.current = true;
+      lastAlignedAt.current = Date.now();
+      setHoldReady(true);
+      return;
+    }
+    alignedRef.current = false;
+    const remaining = ALIGN_HOLD_MS - (Date.now() - lastAlignedAt.current);
+    if (remaining <= 0) {
+      setHoldReady(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setHoldReady(false), remaining);
+    return () => window.clearTimeout(timer);
+  }, [alignedNow, cameraReady, manual]);
+
+  const aligned = withinHeading;
+  const ready =
+    cameraReady && (manual || (reading !== null && (alignedNow || holdReady)));
 
   async function capture() {
     if (!video.current || !ready || index >= 4 || capturing) return;
@@ -283,6 +358,10 @@ export function SpaceCamera({
     stopCamera();
     setCameraReady(false);
     setReading(null);
+    smoothed.current = null;
+    alignedRef.current = false;
+    lastAlignedAt.current = 0;
+    setHoldReady(false);
     setManual(next === "manual");
     setSensorUnavailable(false);
     setMode(next);
@@ -295,17 +374,17 @@ export function SpaceCamera({
       " and aim a little above the horizon."
     : !reading
       ? "Hold the phone upright to get a compass reading."
-      : !aligned
-        ? "Turn " +
-          (difference! > 0 ? "right" : "left") +
-          " " +
-          Math.round(Math.abs(difference!)) +
-          "°"
-        : !correctTilt
-          ? reading.pitch < -5
+      : ready
+        ? "You're lined up. Capture this view."
+        : !aligned
+          ? "Turn " +
+            (difference! > 0 ? "right" : "left") +
+            " " +
+            Math.round(Math.abs(difference!)) +
+            "°"
+          : reading.pitch < PITCH_MIN_ENTER
             ? "Aim a little higher"
-            : "Lower the camera towards the horizon"
-          : "You're lined up. Capture this view.";
+            : "Lower the camera towards the horizon";
 
   return (
     <div className="space-scan">
@@ -401,9 +480,10 @@ export function SpaceCamera({
             <div className="scan-overlay">
               <div className="scan-target">
                 <Compass size={18} /> {targets[index]} · {target}°
+                {!manual && ` (±${HEADING_ENTER_DEG}°)`}
               </div>
               <div className={"scan-reticle" + (ready ? " aligned" : "")}>
-                {!manual && difference !== null && !aligned ? (
+                {!manual && difference !== null && !aligned && !ready ? (
                   difference > 0 ? (
                     <ArrowRight size={44} />
                   ) : (
