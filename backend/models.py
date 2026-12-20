@@ -33,7 +33,7 @@ class ExposureProfile(BaseModel):
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
     timezone: str = "Asia/Kolkata"
-    kind: Literal["balcony", "rooftop", "terrace", "courtyard"] = "balcony"
+    kind: Literal["balcony", "rooftop", "terrace", "courtyard", "room"] = "balcony"
     sectors: list[SkySector] = Field(default_factory=list, max_length=36)
     complete: bool = False
     source: Literal["manual", "photo-assisted", "observed"] = "manual"
@@ -73,6 +73,26 @@ class WeatherHour(BaseModel):
     aqi: float | None = Field(default=None, ge=0)
 
 
+class SolarInterval(BaseModel):
+    start: datetime
+    end: datetime
+    confirmed: bool
+    azimuth: float
+    elevation: float
+
+
+class DirectSunWindow(BaseModel):
+    start: datetime
+    end: datetime
+    confirmed: bool
+    weather_sun: bool
+    expected_seconds: float
+    lower_seconds: float
+    upper_seconds: float
+    azimuth: float
+    elevation: float
+
+
 class SiteHour(BaseModel):
     start: datetime
     end: datetime
@@ -87,3 +107,4 @@ class SiteHour(BaseModel):
     intensity: str
     geometry: Literal["open", "partial", "shaded", "uncertain"]
     weather: WeatherHour
+    solar_intervals: list[SolarInterval] = Field(default_factory=list)

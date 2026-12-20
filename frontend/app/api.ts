@@ -17,7 +17,7 @@ export type Profile = {
   latitude: number;
   longitude: number;
   timezone: string;
-  kind: "balcony" | "rooftop" | "terrace" | "courtyard";
+  kind: "balcony" | "rooftop" | "terrace" | "courtyard" | "room";
   sectors: Sector[];
   complete: boolean;
   source: "manual" | "photo-assisted" | "observed";
@@ -62,12 +62,24 @@ export type Day = {
   sunset: string | null;
   daylight_hours: number | null;
 };
+export type DirectSunWindow = {
+  start: string;
+  end: string;
+  confirmed: boolean;
+  weather_sun: boolean;
+  expected_seconds: number;
+  lower_seconds: number;
+  upper_seconds: number;
+  azimuth: number;
+  elevation: number;
+};
 export type Forecast = {
   space: Space;
   source: string;
   retrieved_at: string;
   hours: Hour[];
   days: Day[];
+  sun_windows?: DirectSunWindow[];
 };
 export type Window = {
   start: string;

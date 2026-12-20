@@ -15,7 +15,7 @@ from mangum import Mangum
 from pydantic import BaseModel, Field, TypeAdapter
 from dotenv import load_dotenv
 
-from backend.activities import ActivityRequirements
+from backend.activities import ActivityRequirements, default_requirements
 from backend.agent import reason_with_strands
 from backend.auth import current_user, verified_email
 from backend.budget import reserve_ai_call
@@ -204,6 +204,27 @@ def get_task(key: str, user=Depends(current_user)):
     if not task:
         raise KeyError("Task not found")
     return task
+
+
+@app.put("/spaces/{key}/sun-reminder")
+def enable_sun_reminder(key: str, user=Depends(current_user)):
+    service.space(user, key)
+    task_id = f"sun-reminder-{key}"
+    previous = store.get(user, "task", task_id)
+    if previous and previous.get("next_check"):
+        return previous
+    now = service.now(user)
+    try:
+        task = store.put(user, "task", {"id": task_id, "space_id": key, "message": "Notify me before direct sunlight arrives",
+            "requirements": default_requirements("direct_sun").model_dump(mode="json"), "status": "CREATED",
+            "engine": "deterministic", "next_check": now.isoformat(), "recommendation": None,
+            "created_at": now.isoformat()}, (previous or {}).get("version"))
+    except Conflict:
+        return store.get(user, "task", task_id)
+    try:
+        return service.enqueue(user, task_id) or task
+    except WeatherUnavailable:
+        return task
 
 
 class TaskUpdate(BaseModel):

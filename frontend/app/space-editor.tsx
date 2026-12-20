@@ -78,6 +78,10 @@ export function SpaceEditor({
     space?.profile.sectors ?? [],
   );
   const [complete, setComplete] = useState(space?.profile.complete ?? false);
+  const [windowHeading, setWindowHeading] = useState("");
+  const [windowWidth, setWindowWidth] = useState(60);
+  const [windowLower, setWindowLower] = useState(0);
+  const [windowUpper, setWindowUpper] = useState(45);
   const [notes, setNotes] = useState(space?.profile.notes ?? "");
   const [needsPhoto, setNeedsPhoto] = useState(
     !space || space.profile.source === "manual",
@@ -433,6 +437,7 @@ export function SpaceEditor({
                     <option value="rooftop">Rooftop</option>
                     <option value="terrace">Terrace</option>
                     <option value="courtyard">Courtyard</option>
+                    <option value="room">Room with a window</option>
                   </select>
                 </label>
               </div>
@@ -714,7 +719,50 @@ export function SpaceEditor({
                 Scan again
               </button>
               {!needsPhoto && (
-                <details className="space-disclosure">
+                <>
+                {kind === "room" && (
+                  <div className="photo-result">
+                    <strong>Confirm your room's window opening</strong>
+                    <p>Stand at the spot where you want sunlight and face outdoors. Confirm the direction and the visible opening around the sun's path. Include nearby buildings and the window frame when estimating the angles.</p>
+                    <div className="form-grid">
+                      <label>
+                        Window faces
+                        <select value={windowHeading} onChange={(e) => setWindowHeading(e.target.value)}>
+                          <option value="">Choose direction</option>
+                          {["North", "North-east", "East", "South-east", "South", "South-west", "West", "North-west"].map((direction, index) => (
+                            <option key={direction} value={index * 45}>{direction} ({index * 45}°)</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        Visible horizontal width
+                        <select value={windowWidth} onChange={(e) => setWindowWidth(Number(e.target.value))}>
+                          <option value={30}>Narrow (30°)</option>
+                          <option value={60}>Medium (60°)</option>
+                          <option value={90}>Wide (90°)</option>
+                          <option value={120}>Very wide (120°)</option>
+                        </select>
+                      </label>
+                      <label>
+                        Lowest visible sky angle (°)
+                        <input type="number" min={0} max={89} value={windowLower} onChange={(e) => setWindowLower(e.target.valueAsNumber)} />
+                      </label>
+                      <label>
+                        Highest visible sky angle (°)
+                        <input type="number" min={1} max={90} value={windowUpper} onChange={(e) => setWindowUpper(e.target.valueAsNumber)} />
+                      </label>
+                    </div>
+                    <p>These are adjustable estimates from your chosen spot. In winter a west-facing window often needs visibility towards the south-west to receive afternoon sun.</p>
+                    <button type="button" className="secondary" disabled={windowHeading === "" || !Number.isFinite(windowLower) || !Number.isFinite(windowUpper) || windowLower < 0 || windowUpper > 90 || windowLower >= windowUpper} onClick={() => {
+                      setSectors([{ heading: Number(windowHeading), width: windowWidth, min_elevation: windowLower, max_elevation: windowUpper }]);
+                      setComplete(true);
+                    }}>
+                      Confirm as my only visible opening
+                    </button>
+                    {complete && sectors.length === 1 && <p role="status">Confirmed opening: {Math.round(sectors[0].heading)}° bearing, {sectors[0].width}° wide, {sectors[0].min_elevation}°–{sectors[0].max_elevation}° elevation.</p>}
+                  </div>
+                )}
+                <details className="space-disclosure" open={kind === "room" ? true : undefined}>
                   <summary>
                     Review sky estimates <ChevronDown size={17} />
                   </summary>
@@ -815,6 +863,7 @@ export function SpaceEditor({
                     </label>
                   </div>
                 </details>
+                </>
               )}
             </fieldset>
           </div>

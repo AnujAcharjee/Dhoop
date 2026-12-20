@@ -55,6 +55,7 @@ const navigation = [
   { id: "settings", icon: Settings, en: "Settings", hi: "सेटिंग्स" },
 ];
 const suggestions = [
+  "Notify me when direct sunlight arrives",
   "Find time to dry my blankets",
   "When can I sit in the sun?",
   "Find 2 hours of sun for my plants",
@@ -200,6 +201,22 @@ function localDate(stamp: string, timezone: string) {
   }).format(new Date(stamp));
 }
 
+function preferredSunHour(forecast: Forecast, dayIndex: number) {
+  const zone = forecast.space.profile.timezone;
+  const date = forecast.days[dayIndex]?.date;
+  const dayHours = forecast.hours.filter((hour) => localDate(hour.start, zone) === date);
+  if (!dayHours.length) return 0;
+  const windows = (forecast.sun_windows ?? []).filter((window) => window.confirmed && window.weather_sun && localDate(window.start, zone) === date);
+  const window = windows.find((item) => new Date(item.end).getTime() > Date.now()) ?? windows[0];
+  if (window) {
+    const timestamp = new Date(window.start).getTime();
+    const index = dayHours.findIndex((hour) => new Date(hour.start).getTime() <= timestamp && timestamp < new Date(hour.end).getTime());
+    if (index >= 0) return index;
+  }
+  return dayHours.reduce((best, hour, index) => hour.direct_seconds > dayHours[best].direct_seconds ||
+    (hour.direct_seconds === dayHours[best].direct_seconds && hour.elevation > dayHours[best].elevation) ? index : best, 0);
+}
+
 function SunPath({
   hours,
   selected,
@@ -261,8 +278,8 @@ function SunPath({
             key={h.start}
             cx={xFor(h)}
             cy={yFor(h)}
-            r={h.direct_seconds > 900 ? 4 : 2.5}
-            fill={h.direct_seconds > 900 ? "#e5a328" : "#c3bcad"}
+            r={h.direct_seconds > 0 ? 4 : 2.5}
+            fill={h.direct_seconds > 0 ? "#e5a328" : "#c3bcad"}
             opacity=".85"
           />
         ))}
@@ -392,6 +409,7 @@ function TaskEditor({
   onClose: () => void;
 }) {
   const [requirements, setRequirements] = useState({ ...task.requirements });
+  const directReminder = requirements.activity === "direct_sun";
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   async function save(event: FormEvent) {
@@ -428,33 +446,33 @@ function TaskEditor({
         <form className="editor-form" onSubmit={save}>
           <div className="form-grid">
             <label>
-              Activity duration (hours)
+              {directReminder ? "Minimum opening duration (minutes)" : "Activity duration (hours)"}
               <input
                 type="number"
-                min="0.5"
-                max="12"
-                step="0.5"
-                value={requirements.duration_hours}
+                min={directReminder ? 5 : 0.5}
+                max={directReminder ? 720 : 12}
+                step={directReminder ? 5 : 0.5}
+                value={directReminder ? Math.round(requirements.duration_hours * 60) : requirements.duration_hours}
                 onChange={(e) =>
                   setRequirements((p) => ({
                     ...p,
-                    duration_hours: Number(e.target.value),
+                    duration_hours: Number(e.target.value) / (directReminder ? 60 : 1),
                   }))
                 }
               />
             </label>
             <label>
-              Minimum direct sun (hours)
+              {directReminder ? "Minimum expected sunlight (minutes)" : "Minimum direct sun (hours)"}
               <input
                 type="number"
                 min="0"
-                max="12"
-                step="0.5"
-                value={requirements.minimum_sun_hours}
+                max={directReminder ? 720 : 12}
+                step={directReminder ? 1 : 0.5}
+                value={directReminder ? Math.round(requirements.minimum_sun_hours * 60) : requirements.minimum_sun_hours}
                 onChange={(e) =>
                   setRequirements((p) => ({
                     ...p,
-                    minimum_sun_hours: Number(e.target.value),
+                    minimum_sun_hours: Number(e.target.value) / (directReminder ? 60 : 1),
                   }))
                 }
               />
@@ -507,7 +525,7 @@ function TaskEditor({
               }
             />
           </label>
-          <label>
+          {!directReminder && <label>
             Maximum rain probability (%)
             <input
               type="number"
@@ -521,7 +539,7 @@ function TaskEditor({
                 }))
               }
             />
-          </label>
+          </label>}
           <label className="check-label">
             <input
               type="checkbox"
@@ -658,7 +676,7 @@ export default function Dhoop() {
       if (revision !== forecastId.current) return;
       setForecast(result);
       setDayIndex(0);
-      setHourIndex(11);
+      setHourIndex(preferredSunHour(result, 0));
     } catch (e) {
       if (revision !== forecastId.current) return;
       setForecast(null);
@@ -725,12 +743,17 @@ export default function Dhoop() {
         (h) => localDate(h.start, timezone) === selectedDay?.date,
       ) || [],
     current = hours[Math.min(hourIndex, hours.length - 1)];
-  const bestHours = hours
-    .filter((h) => h.direct_seconds >= 900)
-    .sort((a, b) => b.direct_wm2 - a.direct_wm2);
+  const daySunWindows = (forecast?.sun_windows ?? []).filter(
+    (window) => localDate(window.start, timezone) === selectedDay?.date,
+  );
+  const confirmedSunWindows = daySunWindows.filter((window) => window.confirmed);
+  const availableSunWindows = confirmedSunWindows.filter((window) => window.weather_sun);
+  const nextSunWindow = availableSunWindows.find((window) => new Date(window.end).getTime() > Date.now()) ?? availableSunWindows[0];
+  const displayedSunWindows = confirmedSunWindows.length ? confirmedSunWindows : daySunWindows.filter((window) => window.weather_sun);
   const active = tasks.filter(
     (t) => !["COMPLETED", "CANCELLED", "EXPIRED"].includes(t.status),
   );
+  const sunReminder = active.find((task) => task.space_id === spaceId && task.requirements.activity === "direct_sun");
   const t = (en: string, hi: string) => (language === "hi" ? hi : en);
   const openEditor = (selected?: Space) => {
     setEditing(selected);
@@ -861,6 +884,20 @@ export default function Dhoop() {
       setError((e as Error).message);
     }
   }
+  async function enableSunReminder() {
+    if (!spaceId || sunReminder || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await request<Task>(`/spaces/${spaceId}/sun-reminder`, { method: "PUT" });
+      emitAlert("Daily sunlight reminder enabled.");
+      await refresh();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
   async function inspectTask(id: string) {
     setActiveHistory(id);
     try {
@@ -938,17 +975,21 @@ export default function Dhoop() {
               <button onClick={() => setEditingTask(task)}>
                 Adjust requirements
               </button>
-              <button onClick={() => void updateTask(task.id, "IN_PROGRESS")}>
-                Start activity
-              </button>
-              <button onClick={() => void updateTask(task.id, "COMPLETED")}>
-                Mark complete
-              </button>
-              <button onClick={() => void updateTask(task.id, "POSTPONED")}>
-                Postpone
-              </button>
+              {task.requirements.activity !== "direct_sun" && (
+                <>
+                  <button onClick={() => void updateTask(task.id, "IN_PROGRESS")}>
+                    Start activity
+                  </button>
+                  <button onClick={() => void updateTask(task.id, "COMPLETED")}>
+                    Mark complete
+                  </button>
+                  <button onClick={() => void updateTask(task.id, "POSTPONED")}>
+                    Postpone
+                  </button>
+                </>
+              )}
               <button onClick={() => void updateTask(task.id, "CANCELLED")}>
-                Cancel
+                {task.requirements.activity === "direct_sun" ? "Turn off reminder" : "Cancel"}
               </button>
             </>
           )}
@@ -1078,7 +1119,7 @@ export default function Dhoop() {
               right where you live.
             </h1>
             <p>
-              Discover when your balcony, terrace or rooftop will receive
+              Discover when your room, balcony, terrace or rooftop will receive
               sunlight, and let Dhoop find the best time for everyday
               activities.
             </p>
@@ -1137,12 +1178,13 @@ export default function Dhoop() {
                           {t("Expected direct sunlight", "अनुमानित सीधी धूप")}
                         </div>
                         <div className="hero-number">
-                          {selectedDay.sunshine_hours.toFixed(1)}
-                          <span>h</span>
+                          {selectedDay.sunshine_hours > 0 && selectedDay.sunshine_hours < 1 ? Math.max(1, Math.round(selectedDay.sunshine_hours * 60)) : selectedDay.sunshine_hours.toFixed(1)}
+                          <span>{selectedDay.sunshine_hours > 0 && selectedDay.sunshine_hours < 1 ? "min" : "h"}</span>
                         </div>
                         <p className="hero-range">
-                          Estimate range {selectedDay.lower_hours.toFixed(1)}–
-                          {selectedDay.upper_hours.toFixed(1)} h
+                          Estimate range {selectedDay.upper_hours > 0 && selectedDay.upper_hours < 1
+                            ? `${Math.round(selectedDay.lower_hours * 60)}–${Math.round(selectedDay.upper_hours * 60)} min`
+                            : `${selectedDay.lower_hours.toFixed(1)}–${selectedDay.upper_hours.toFixed(1)} h`}
                         </p>
                         {selectedDay.sunrise && selectedDay.sunset && (
                           <p className="hero-range">
@@ -1153,11 +1195,11 @@ export default function Dhoop() {
                         <div className="hero-window">
                           <Sun size={19} />
                           <div>
-                            <small>Strongest sunlight</small>
+                            <small>Expected direct-sun window</small>
                             <strong>
-                              {bestHours[0]
-                                ? `${clock(bestHours[0].start, timezone)} – ${clock(bestHours[0].end, timezone)}`
-                                : "Limited direct sun"}
+                              {nextSunWindow
+                                ? `${clock(nextSunWindow.start, timezone)} – ${clock(nextSunWindow.end, timezone)}`
+                                : confirmedSunWindows.length ? "Opening aligns · cloudy forecast" : space.profile.complete ? "Sun path misses this opening" : "Confirm the visible opening"}
                             </strong>
                           </div>
                         </div>
@@ -1173,6 +1215,37 @@ export default function Dhoop() {
                         onSelect={setHourIndex}
                         timezone={timezone}
                       />
+                    </section>
+                    <section className="panel direct-sun-panel">
+                      <div className="panel-heading">
+                        <div>
+                          <h2>{t("Direct sunlight timing", "सीधी धूप का समय")}</h2>
+                          <p>When the sun aligns with your opening. Times are approximate to 5 minutes; weather is forecast hourly.</p>
+                        </div>
+                        <button className="secondary" disabled={busy || !!sunReminder} onClick={() => void enableSunReminder()}>
+                          <Bell size={17} /> {sunReminder ? "Reminder enabled" : "Notify me"}
+                        </button>
+                      </div>
+                      {displayedSunWindows.length ? (
+                        <div className="direct-sun-list">
+                          {displayedSunWindows.map((window) => (
+                            <div className="direct-sun-row" key={`${window.start}-${window.confirmed}`}>
+                              <Sun size={20} />
+                              <div>
+                                <strong>{clock(window.start, timezone)} – {clock(window.end, timezone)}</strong>
+                                <p>{directions[Math.round(window.azimuth / 45) % 8]} {Math.round(window.azimuth)}° · Sun elevation {Math.round(window.elevation)}° near start</p>
+                              </div>
+                              <div>
+                                <strong>{window.weather_sun ? `${window.expected_seconds < 60 ? "<1" : Math.round(window.expected_seconds / 60)} min expected` : "No direct sun forecast"}</strong>
+                                <p>{window.confirmed ? "Visible opening" : "Possible · confirm opening"}</p>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="field-help">{space.profile.complete ? "The sun's path does not enter the confirmed opening on this day. Check the window direction and visible sky angles if that looks wrong." : "No confirmed direct-sun interval. Review the visible sky angles in your space to improve the estimate."}</p>
+                      )}
+                      <p className="field-help">The daily reminder checks the latest forecast and alerts up to 30 minutes before an expected interval. Enable email alerts in Settings to receive reminders with the browser closed.</p>
                     </section>
                     <section className="conditions">
                       <div>
@@ -1259,7 +1332,7 @@ export default function Dhoop() {
                             className={dayIndex === i ? "day selected" : "day"}
                             onClick={() => {
                               setDayIndex(i);
-                              setHourIndex(11);
+                              setHourIndex(preferredSunHour(forecast, i));
                             }}
                           >
                             <span>
@@ -1273,7 +1346,7 @@ export default function Dhoop() {
                             ) : (
                               <CloudSun size={29} />
                             )}
-                            <strong>{day.sunshine_hours.toFixed(1)}h</strong>
+                            <strong>{day.sunshine_hours > 0 && day.sunshine_hours < 1 ? `${Math.max(1, Math.round(day.sunshine_hours * 60))}m` : `${day.sunshine_hours.toFixed(1)}h`}</strong>
                             <i
                               style={{
                                 background: `linear-gradient(to right,#e5ac39 ${Math.min((day.sunshine_hours / 9) * 100, 100)}%,#eee7d6 0)`,

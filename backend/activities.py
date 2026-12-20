@@ -1,13 +1,13 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from backend.models import SiteHour
+from backend.models import DirectSunWindow, SiteHour
 
 
 class ActivityRequirements(BaseModel):
-    activity: Literal["laundry", "sitting", "gardening", "exercise", "food_drying", "picnic", "general"] = "general"
+    activity: Literal["laundry", "sitting", "gardening", "exercise", "food_drying", "picnic", "general", "direct_sun"] = "general"
     duration_hours: float = Field(default=2, gt=0, le=12)
     minimum_sun_hours: float = Field(default=1, ge=0, le=12)
     earliest_hour: int = Field(default=6, ge=0, le=23)
@@ -37,6 +37,7 @@ DEFAULTS = {
     "food_drying": (4, 3, 65, 25),
     "picnic": (2, 1, 100, 25),
     "general": (2, 1, 100, 35),
+    "direct_sun": (1 / 12, 0, 100, 100),
 }
 
 
@@ -53,10 +54,50 @@ class ActivityWindow(BaseModel):
 
 def default_requirements(activity: str) -> ActivityRequirements:
     duration, sun, _, _ = DEFAULTS[activity]
+    if activity == "direct_sun":
+        return ActivityRequirements(activity=activity, duration_hours=duration, minimum_sun_hours=sun,
+                                    earliest_hour=0, latest_hour=24, max_rain_probability=100, repeat_daily=True)
     return ActivityRequirements(activity=activity, duration_hours=duration, minimum_sun_hours=sun)
 
 
+def evaluate_direct_windows(windows: list[DirectSunWindow], requirements: ActivityRequirements, now: datetime,
+                            forecast: list[SiteHour]) -> list[ActivityWindow]:
+    results = []
+    for window in windows:
+        if not window.confirmed or not window.weather_sun or window.end <= now:
+            continue
+        if window.start.hour < requirements.earliest_hour or window.start.hour >= requirements.latest_hour:
+            continue
+        latest = window.start.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(hours=requirements.latest_hour)
+        if window.end > latest:
+            continue
+        if requirements.not_before and window.start < requirements.not_before:
+            continue
+        if requirements.deadline and window.end > requirements.deadline:
+            continue
+        seconds = (window.end - window.start).total_seconds()
+        if seconds < requirements.duration_hours * 3600 or window.expected_seconds < requirements.minimum_sun_hours * 3600:
+            continue
+        overlapping = [hour for hour in forecast if hour.start < window.end and hour.end > window.start]
+        if requirements.minimum_intensity and max(hour.direct_wm2 for hour in overlapping) < requirements.minimum_intensity:
+            continue
+        if max(hour.weather.precipitation_probability for hour in overlapping) > requirements.max_rain_probability:
+            continue
+        results.append(ActivityWindow(
+            start=window.start, end=window.end, sunshine_hours=round(window.expected_seconds / 3600, 4),
+            lower_hours=round(window.lower_seconds / 3600, 4), upper_hours=round(window.upper_seconds / 3600, 4),
+            score=round(100 * window.expected_seconds / seconds),
+            reason="The sun is expected to align with your visible opening during this interval; clouds may interrupt it.",
+            meets_requirements=True,
+        ))
+    return results
+
+
 def evaluate_windows(forecast: list[SiteHour], requirements: ActivityRequirements, now: datetime) -> list[ActivityWindow]:
+    if requirements.activity == "direct_sun":
+        from backend.sunlight import direct_sun_windows
+
+        return evaluate_direct_windows(direct_sun_windows(forecast), requirements, now, forecast)
     _, _, max_humidity, max_wind = DEFAULTS[requirements.activity]
     windows = []
     for index, first in enumerate(forecast):

@@ -4,15 +4,15 @@ from math import cos, radians, sin
 from astral import Observer
 from astral.sun import azimuth, elevation
 
-from backend.models import ExposureProfile, SiteHour, WeatherHour
+from backend.models import DirectSunWindow, ExposureProfile, SiteHour, SolarInterval, WeatherHour
 
 
 def sky_visibility(profile: ExposureProfile, bearing: float, altitude: float) -> bool | None:
     if altitude <= 0:
         return False
     sectors = [sector for sector in profile.sectors if sector.contains_heading(bearing)]
-    if sectors:
-        return any(sector.min_elevation <= altitude <= sector.max_elevation for sector in sectors)
+    if any(sector.min_elevation <= altitude <= sector.max_elevation for sector in sectors):
+        return True
     return False if profile.complete else None
 
 
@@ -20,10 +20,20 @@ def estimate_hour(profile: ExposureProfile, weather: WeatherHour) -> SiteHour:
     start = weather.end - timedelta(hours=1)
     observer = Observer(profile.latitude, profile.longitude)
     visible, unknown, projected = 0, 0, 0.0
+    intervals = []
     for index in range(12):
-        moment = start + timedelta(minutes=5 * index + 2.5)
+        sample_start = start + timedelta(minutes=5 * index)
+        sample_end = sample_start + timedelta(minutes=5)
+        moment = sample_start + timedelta(minutes=2.5)
         bearing, altitude = azimuth(observer, moment), elevation(observer, moment)
         visibility = sky_visibility(profile, bearing, altitude)
+        if visibility is not False:
+            confirmed = visibility is True
+            if intervals and intervals[-1].end == sample_start and intervals[-1].confirmed == confirmed:
+                intervals[-1].end = sample_end
+            else:
+                intervals.append(SolarInterval(start=sample_start, end=sample_end, confirmed=confirmed,
+                                               azimuth=round(bearing, 1), elevation=round(altitude, 1)))
         if visibility is True:
             visible += 300
             projected += max(0, sin(radians(altitude)))
@@ -49,8 +59,41 @@ def estimate_hour(profile: ExposureProfile, weather: WeatherHour) -> SiteHour:
         elevation=round(elevation(observer, middle), 1), direct_seconds=round(expected, 1),
         lower_seconds=round(lower, 1), upper_seconds=round(upper, 1), direct_wm2=round(direct, 1),
         diffuse_wm2=round(diffuse, 1) if diffuse is not None else None, score=score, intensity=intensity,
-        geometry=geometry, weather=weather)
+        geometry=geometry, weather=weather, solar_intervals=intervals)
 
 
 def calculate_forecast(profile: ExposureProfile, hours: list[WeatherHour]) -> list[SiteHour]:
     return [estimate_hour(profile, hour) for hour in hours]
+
+
+def direct_sun_windows(hours: list[SiteHour]) -> list[DirectSunWindow]:
+    """Merge adjacent five-minute solar alignments while retaining hourly weather uncertainty."""
+    windows = []
+    for hour in hours:
+        sunshine = hour.weather.sunshine_seconds
+        for interval in hour.solar_intervals:
+            seconds = (interval.end - interval.start).total_seconds()
+            expected = seconds * sunshine / 3600 * (1 if interval.confirmed else 0.5)
+            lower = max(0, seconds + sunshine - 3600) if interval.confirmed else 0
+            upper = min(seconds, sunshine)
+            weather_sun = sunshine > 0
+            if (windows and windows[-1].end == interval.start
+                    and windows[-1].start.date() == interval.start.date()
+                    and windows[-1].confirmed == interval.confirmed
+                    and windows[-1].weather_sun == weather_sun):
+                window = windows[-1]
+                window.end = interval.end
+                window.expected_seconds += expected
+                window.lower_seconds += lower
+                window.upper_seconds += upper
+            else:
+                windows.append(DirectSunWindow(
+                    start=interval.start, end=interval.end, confirmed=interval.confirmed,
+                    weather_sun=weather_sun, expected_seconds=expected, lower_seconds=lower,
+                    upper_seconds=upper, azimuth=interval.azimuth, elevation=interval.elevation,
+                ))
+    for window in windows:
+        window.expected_seconds = round(window.expected_seconds, 1)
+        window.lower_seconds = round(window.lower_seconds, 1)
+        window.upper_seconds = round(window.upper_seconds, 1)
+    return windows

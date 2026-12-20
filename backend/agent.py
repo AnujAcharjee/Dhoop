@@ -36,6 +36,8 @@ def interpret_request(message: str, now: datetime) -> ActivityRequirements:
         if any(term in text for term in terms):
             activity = kind
             break
+    if activity == "general" and ("sun" in text or "धूप" in text) and any(term in text for term in ("notify", "remind", "alert", "direct sun", "sunlight timing", "sunlight window", "सूचित")):
+        activity = "direct_sun"
     defaults = default_requirements(activity)
     number_words = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "एक": 1, "दो": 2, "तीन": 3, "चार": 4, "पाँच": 5}
     duration = re.search(r"(\d+(?:\.\d+)?|" + "|".join(number_words) + r")\s*(?:hours?|hrs?|घंटे|घंटा)", text)
@@ -64,6 +66,8 @@ def interpret_request(message: str, now: datetime) -> ActivityRequirements:
 
 def reason_with_strands(message: str, now: datetime, store=None) -> tuple[ActivityRequirements, str]:
     fallback = interpret_request(message, now)
+    if fallback.activity == "direct_sun":
+        return fallback, "deterministic"
     if not os.getenv("GEMINI_API_KEY"):
         return fallback, "deterministic"
     try:

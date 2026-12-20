@@ -7,11 +7,11 @@ from zoneinfo import ZoneInfo
 from astral import Observer
 from astral.sun import sun
 
-from backend.activities import ActivityRequirements, evaluate_windows
+from backend.activities import ActivityRequirements, evaluate_direct_windows, evaluate_windows
 from backend.agent import explain_plan
 from backend.models import ExposureProfile
 from backend.store import Conflict, utc_now
-from backend.sunlight import calculate_forecast
+from backend.sunlight import calculate_forecast, direct_sun_windows
 from backend.weather import ForecastProvider
 
 
@@ -79,7 +79,8 @@ class DhoopService:
                 day["daylight_hours"] = round((daylight["sunset"] - daylight["sunrise"]).total_seconds() / 3600, 2)
             except ValueError:
                 day.update(sunrise=None, sunset=None, daylight_hours=None)
-        result = {"space": space, "source": source, "retrieved_at": retrieved.isoformat(), "hours": hours, "days": list(days.values())}
+        result = {"space": space, "source": source, "retrieved_at": retrieved.isoformat(), "hours": hours, "days": list(days.values()),
+                  "sun_windows": direct_sun_windows(hours)}
         if len(self.forecast_cache) >= 64:
             self.forecast_cache.pop(next(iter(self.forecast_cache)))
         self.forecast_cache[cache_key] = result
@@ -101,6 +102,8 @@ class DhoopService:
             if self.store.get(owner, "space", task["space_id"]) is not None:
                 raise
             return self.cancel_space_task(owner, task_id, task["space_id"])
+        if requirements.activity == "direct_sun":
+            return self.evaluate_sun_reminder(owner, task, requirements, data, now)
         zone = ZoneInfo(data["space"]["profile"]["timezone"])
         local = now.astimezone(zone)
         tomorrow = (local + timedelta(days=1)).replace(hour=6, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
@@ -151,9 +154,54 @@ class DhoopService:
             self.notify(owner, saved, now)
         return saved
 
-    def notify(self, owner, task, now):
-        key = f"{task['id']}:{task['version']}"
-        message = f"Dhoop: {task['message']} — {task['reason']}"
+    def evaluate_sun_reminder(self, owner, task, requirements, data, now):
+        windows = evaluate_direct_windows(data["sun_windows"], requirements, now, data["hours"])
+        best = windows[0] if windows else None
+        zone = ZoneInfo(data["space"]["profile"]["timezone"])
+        local = now.astimezone(zone)
+        tomorrow = (local + timedelta(days=1)).replace(hour=6, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+        previous = task.get("recommendation")
+        expired = requirements.deadline and now >= requirements.deadline
+        last_alert = task.get("direct_alert_until")
+        completed = not requirements.repeat_daily and last_alert and now >= datetime.fromisoformat(last_alert)
+        should_notify = False
+        if expired or completed:
+            status, next_check, best = ("EXPIRED" if expired else "COMPLETED"), None, None
+            reason = "Sunlight reminder finished."
+        elif best:
+            status = "RECOMMENDED"
+            should_notify = best.start <= now + timedelta(minutes=30)
+            checkpoint = now + timedelta(hours=1) if best.start.date() == local.date() else tomorrow
+            next_check = min(checkpoint, best.end, max(now + timedelta(minutes=15), best.start - timedelta(minutes=30)))
+            reason = best.reason
+        else:
+            pending = next((window for window in data["sun_windows"] if window.confirmed and window.start.date() == local.date() and window.end > now), None)
+            next_check = min(now + timedelta(hours=1), max(now + timedelta(minutes=30), pending.start - timedelta(minutes=30))) if pending else tomorrow
+            status = "MONITORING"
+            reason = "Waiting for direct sunshine through a confirmed opening. Review your window direction and shade angles if needed."
+        if next_check and requirements.deadline:
+            next_check = min(next_check, requirements.deadline)
+        recommendation = best.model_dump(mode="json") if best else None
+        new = {**task, "status": status, "recommendation": recommendation, "reason": reason,
+               "next_check": next_check.isoformat() if next_check else None, "evaluated_at": now.isoformat(), "source": data["source"]}
+        if should_notify and best:
+            new["direct_alert_until"] = best.end.isoformat()
+        saved = self.store.put(owner, "task", new, expected=task["version"])
+        changed = (previous or {}).get("start") != (recommendation or {}).get("start") or task["status"] != status
+        if changed:
+            self.store.put(owner, f"history:{task['id']}", {"id": now.isoformat() + "-" + str(saved["version"]), "status": status,
+                "reason": reason, "at": now.isoformat(), "recommendation": recommendation, "source": data["source"],
+                "steps": ["Checked sun position against your opening", "Combined alignment with forecast sunshine", reason]})
+        if should_notify and best:
+            start, end = best.start.astimezone(zone), best.end.astimezone(zone)
+            message = (f"Direct sun is expected at {data['space']['profile']['name']} around "
+                       f"{start:%H:%M}–{end:%H:%M}. Make the most of this window while the sky permits.")
+            self.notify(owner, saved, now, key=f"{task['id']}:direct-sun:{best.start.isoformat()}", message=message)
+        return saved
+
+    def notify(self, owner, task, now, key=None, message=None):
+        key = key or f"{task['id']}:{task['version']}"
+        message = message or f"Dhoop: {task['message']} — {task['reason']}"
         try:
             self.store.put(owner, "notification", {"id": key, "message": message, "at": now.isoformat(), "task_id": task["id"]})
         except Conflict:
