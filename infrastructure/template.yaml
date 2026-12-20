@@ -169,6 +169,13 @@ Resources:
             Path: /health
             Method: GET
             Auth: {Authorizer: NONE}
+        Preflight:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: '/{proxy+}'
+            Method: OPTIONS
+            Auth: {Authorizer: NONE}
         Default:
           Type: HttpApi
           Properties: {ApiId: !Ref HttpApi, Path: '/{proxy+}', Method: ANY}

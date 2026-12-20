@@ -119,6 +119,48 @@ export type Photo = {
   views?: { view: number; description: string }[];
 };
 
+let redirectingToSignIn = false;
+
+export async function startCognitoSignIn(): Promise<boolean> {
+  if (typeof window === "undefined") return false;
+  const domain = process.env.NEXT_PUBLIC_COGNITO_DOMAIN;
+  const client = process.env.NEXT_PUBLIC_COGNITO_CLIENT_ID;
+  if (!domain || !client) return false;
+  if (redirectingToSignIn) return true;
+  redirectingToSignIn = true;
+  const verifier = Array.from(
+    crypto.getRandomValues(new Uint8Array(32)),
+    (v) => v.toString(16).padStart(2, "0"),
+  ).join("");
+  const state = crypto.randomUUID();
+  sessionStorage.setItem("dhoop_pkce", verifier);
+  sessionStorage.setItem("dhoop_oauth_state", state);
+  const challenge = btoa(
+    String.fromCharCode(
+      ...new Uint8Array(
+        await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(verifier),
+        ),
+      ),
+    ),
+  )
+    .replaceAll("+", "-")
+    .replaceAll("/", "_")
+    .replaceAll("=", "");
+  const params = new URLSearchParams({
+    client_id: client,
+    response_type: "code",
+    scope: "openid email profile aws.cognito.signin.user.admin",
+    redirect_uri: window.location.origin,
+    code_challenge_method: "S256",
+    code_challenge: challenge,
+    state,
+  });
+  window.location.assign(`${domain}/oauth2/authorize?${params}`);
+  return true;
+}
+
 export async function request<T>(
   path: string,
   options?: RequestInit,
@@ -137,6 +179,13 @@ export async function request<T>(
     cache: "no-store",
   });
   if (!response.ok) {
+    if (response.status === 401 && typeof window !== "undefined") {
+      sessionStorage.removeItem("dhoop_access_token");
+      const params = new URLSearchParams(window.location.search);
+      if (!params.has("code") && !params.has("error")) {
+        void startCognitoSignIn();
+      }
+    }
     const error = await response.json().catch(() => ({}));
     throw new Error(
       typeof error.detail === "string"

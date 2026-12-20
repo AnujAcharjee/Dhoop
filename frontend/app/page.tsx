@@ -36,6 +36,7 @@ import {
   clock,
   dateLabel,
   request,
+  startCognitoSignIn,
   type Forecast,
   type History,
   type Hour,
@@ -361,38 +362,6 @@ function SignIn() {
   const domain = process.env.NEXT_PUBLIC_COGNITO_DOMAIN;
   const client = process.env.NEXT_PUBLIC_COGNITO_CLIENT_ID;
   if (!domain || !client) return null;
-  async function signIn() {
-    const verifier = Array.from(
-      crypto.getRandomValues(new Uint8Array(32)),
-      (v) => v.toString(16).padStart(2, "0"),
-    ).join("");
-    const state = crypto.randomUUID();
-    sessionStorage.setItem("dhoop_pkce", verifier);
-    sessionStorage.setItem("dhoop_oauth_state", state);
-    const challenge = btoa(
-      String.fromCharCode(
-        ...new Uint8Array(
-          await crypto.subtle.digest(
-            "SHA-256",
-            new TextEncoder().encode(verifier),
-          ),
-        ),
-      ),
-    )
-      .replaceAll("+", "-")
-      .replaceAll("/", "_")
-      .replaceAll("=", "");
-    const params = new URLSearchParams({
-      client_id: client!,
-      response_type: "code",
-      scope: "openid email profile aws.cognito.signin.user.admin",
-      redirect_uri: window.location.origin,
-      code_challenge_method: "S256",
-      code_challenge: challenge,
-      state,
-    });
-    window.location.assign(`${domain}/oauth2/authorize?${params}`);
-  }
   return (
     <button
       className="secondary"
@@ -405,7 +374,7 @@ function SignIn() {
             logout_uri: window.location.origin,
           });
           window.location.assign(`${domain}/logout?${params}`);
-        } else void signIn();
+        } else void startCognitoSignIn();
       }}
     >
       {signedIn ? "Sign out" : "Sign in"}
