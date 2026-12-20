@@ -112,7 +112,7 @@ def analyze_photo(data: bytes, heading: float | None, pitch: float | None = None
     return observation
 
 
-def analyze_views(images: list[bytes], geometries: list[PhotoGeometry]) -> MultiPhotoResult:
+def prepare_views(images: list[bytes], geometries: list[PhotoGeometry]) -> list[tuple[bytes, float]]:
     if len(images) != 4 or len(geometries) != 4:
         raise ValueError("Capture four views, one in each compass direction")
     for index, geometry in enumerate(geometries):
@@ -120,7 +120,14 @@ def analyze_views(images: list[bytes], geometries: list[PhotoGeometry]) -> Multi
             raise ValueError("Each photo must face its designated compass direction")
     if any(len(image) > 750_000 for image in images):
         raise ValueError("Each captured image must be smaller than 750 KB")
-    prepared = [prepare_image(image) for image in images]
+    return [prepare_image(image) for image in images]
+
+
+def analyze_views(images: list[bytes], geometries: list[PhotoGeometry]) -> MultiPhotoResult:
+    return analyze_prepared_views(prepare_views(images, geometries), geometries)
+
+
+def analyze_prepared_views(prepared: list[tuple[bytes, float]], geometries: list[PhotoGeometry]) -> MultiPhotoResult:
     if not os.getenv("GEMINI_API_KEY"):
         raise RuntimeError("Photo analysis is unavailable until a Gemini API key is configured.")
     from google import genai
@@ -140,7 +147,7 @@ def analyze_views(images: list[bytes], geometries: list[PhotoGeometry]) -> Multi
             f"View {index}: heading {geometry.heading}°, estimated tilt {geometry.pitch}°, approximate horizontal FOV {geometry.fov}°.",
             types.Part.from_bytes(data=image, mime_type="image/jpeg"),
         ])
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options=types.HttpOptions(timeout=150_000))
     response = client.models.generate_content(
         model=os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite"),
         contents=contents,

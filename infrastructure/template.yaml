@@ -15,6 +15,12 @@ Parameters:
   GeminiModel:
     Type: String
     Default: gemini-3.1-flash-lite
+  LambdaRuntimeRoleArn:
+    Type: String
+    Description: Pre-provisioned Dhoop Lambda runtime role from bootstrap.yaml
+  SchedulerInvokeRoleArn:
+    Type: String
+    Description: Pre-provisioned Dhoop Scheduler invocation role from bootstrap.yaml
 Conditions:
   HasGeminiKey: !Not [!Equals [!Ref GeminiSecretArn, '']]
 Globals:
@@ -70,6 +76,34 @@ Resources:
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
         maxReceiveCount: 5
+  PhotoBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      LifecycleConfiguration:
+        Rules:
+          - {Id: ExpirePhotos, Status: Enabled, ExpirationInDays: 1}
+  PhotoDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 180
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+  PhotoQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 1080
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt PhotoDeadLetterQueue.Arn
+        maxReceiveCount: 3
   UserPool:
     Type: AWS::Cognito::UserPool
     Properties:
@@ -119,18 +153,14 @@ Resources:
   ApiFunction:
     Type: AWS::Serverless::Function
     Properties:
+      Role: !Ref LambdaRuntimeRoleArn
       CodeUri: .build/
       Handler: backend.main.handler
       Environment:
         Variables:
           GEMINI_API_KEY: !If [HasGeminiKey, !Sub '{{resolve:secretsmanager:${GeminiSecretArn}:SecretString}}', '']
-      Policies:
-        - DynamoDBCrudPolicy: {TableName: !Ref DhoopTable}
-        - SQSSendMessagePolicy: {QueueName: !GetAtt EvaluationQueue.QueueName}
-        - Statement:
-            - Effect: Allow
-              Action: [sns:CreateTopic, sns:Subscribe, sns:Unsubscribe, sns:GetSubscriptionAttributes]
-              Resource: !Sub 'arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:${AWS::StackName}-email-*'
+          DHOOP_PHOTO_BUCKET: !Ref PhotoBucket
+          DHOOP_PHOTO_QUEUE_URL: !Ref PhotoQueue
       Events:
         Health:
           Type: HttpApi
@@ -145,18 +175,12 @@ Resources:
   WorkerFunction:
     Type: AWS::Serverless::Function
     Properties:
+      Role: !Ref LambdaRuntimeRoleArn
       CodeUri: .build/
       Handler: backend.worker.handler
       Environment:
         Variables:
           GEMINI_API_KEY: !If [HasGeminiKey, !Sub '{{resolve:secretsmanager:${GeminiSecretArn}:SecretString}}', '']
-      Policies:
-        - DynamoDBCrudPolicy: {TableName: !Ref DhoopTable}
-        - SQSPollerPolicy: {QueueName: !GetAtt EvaluationQueue.QueueName}
-        - Statement:
-            - Effect: Allow
-              Action: sns:Publish
-              Resource: !Sub 'arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:${AWS::StackName}-email-*'
       Events:
         Evaluate:
           Type: SQS
@@ -166,18 +190,47 @@ Resources:
   SchedulerFunction:
     Type: AWS::Serverless::Function
     Properties:
+      Role: !Ref LambdaRuntimeRoleArn
       CodeUri: .build/
       Handler: backend.worker.schedule
       Timeout: 30
-      Policies:
-        - DynamoDBReadPolicy: {TableName: !Ref DhoopTable}
-        - SQSSendMessagePolicy: {QueueName: !GetAtt EvaluationQueue.QueueName}
       Events:
         DueTasks:
           Type: ScheduleV2
           Properties:
+            Name: !Sub '${AWS::StackName}-monitor'
+            RoleArn: !Ref SchedulerInvokeRoleArn
             ScheduleExpression: rate(15 minutes)
             FlexibleTimeWindow: {Mode: 'OFF'}
+  PhotoFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Role: !Ref LambdaRuntimeRoleArn
+      CodeUri: .build/
+      Handler: backend.photo_jobs.handler
+      MemorySize: 1024
+      Timeout: 180
+      Environment:
+        Variables:
+          DHOOP_PHOTO_BUCKET: !Ref PhotoBucket
+          DHOOP_PHOTO_DLQ_ARN: !GetAtt PhotoDeadLetterQueue.Arn
+          GEMINI_API_KEY: !If [HasGeminiKey, !Sub '{{resolve:secretsmanager:${GeminiSecretArn}:SecretString}}', '']
+      Events:
+        Analyze:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt PhotoQueue.Arn
+            BatchSize: 1
+        FailedAnalysis:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt PhotoDeadLetterQueue.Arn
+            BatchSize: 1
+  PhotoLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${PhotoFunction}'
+      RetentionInDays: 14
   ApiLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:

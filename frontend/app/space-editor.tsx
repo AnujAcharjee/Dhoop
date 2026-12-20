@@ -25,6 +25,20 @@ import { SpaceCamera, type CapturedView } from "./space-camera";
 type Location = Pick<Profile, "latitude" | "longitude" | "timezone">;
 const setupSteps = ["Space details", "Location", "Photo scan", "Review"];
 
+type AnalysisJob = { job_id: string; status: "QUEUED" | "PROCESSING" | "COMPLETED" | "FAILED"; result?: Photo; error?: string };
+type AnalysisDraft = { jobId: string; name: string; kind: Profile["kind"]; location: Location; geometries: PhotoGeometry[] };
+
+async function waitForPhoto(job: AnalysisJob, signal: AbortSignal): Promise<Photo> {
+  for (let attempt = 0; attempt < 240; attempt++) {
+    signal.throwIfAborted();
+    if (job.status === "COMPLETED" && job.result) return job.result;
+    if (job.status === "FAILED") throw new Error(job.error || "Photo analysis failed. Please try again.");
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+    job = await request<AnalysisJob>(`/exposure/jobs/${job.job_id}`, { signal });
+  }
+  throw new Error("Photo analysis is taking longer than expected. Please try again later.");
+}
+
 export function SpaceEditor({
   space,
   onSave,
@@ -73,6 +87,52 @@ export function SpaceEditor({
   const [step, setStep] = useState(0);
   const [completed, setCompleted] = useState(0);
   const form = useRef<HTMLFormElement>(null);
+  const draftKey = `dhoop_photo_draft_${space?.id ?? "new"}`;
+  const analysisController = useRef<AbortController | null>(null);
+
+  function applyAnalysis(result: Photo, geometries: PhotoGeometry[]) {
+    setPhoto(result);
+    setPhotoViews(geometries);
+    setSectors(result.suggested_sectors);
+    setComplete(false);
+    setNotes([result.description, result.visible_sky, ...result.obstacles].join(". ").slice(0, 1000));
+    setNeedsPhoto(false);
+    advance(2);
+  }
+
+  useEffect(() => {
+    let draft: AnalysisDraft | null = null;
+    try {
+      draft = JSON.parse(sessionStorage.getItem(draftKey) || "null");
+    } catch {
+      sessionStorage.removeItem(draftKey);
+    }
+    if (draft) {
+      const pending = draft;
+      const controller = new AbortController();
+      analysisController.current = controller;
+      setBusy(true);
+      void (async () => {
+        try {
+          const job = await request<AnalysisJob>(`/exposure/jobs/${pending.jobId}`, { signal: controller.signal });
+          setName(pending.name);
+          setKind(pending.kind);
+          setLocation(pending.location);
+          setCompleted(2);
+          setStep(2);
+          applyAnalysis(await waitForPhoto(job, controller.signal), pending.geometries);
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            setError((error as Error).message);
+            sessionStorage.removeItem(draftKey);
+          }
+        } finally {
+          if (!controller.signal.aborted) setBusy(false);
+        }
+      })();
+    }
+    return () => analysisController.current?.abort();
+  }, [draftKey]);
 
   useEffect(() => {
     form.current?.scrollTo({ top: 0 });
@@ -90,6 +150,7 @@ export function SpaceEditor({
   }
 
   function resetPhoto() {
+    sessionStorage.removeItem(draftKey);
     setPhoto(null);
     setPhotoViews([]);
     setScanVersion((version) => version + 1);
@@ -133,6 +194,8 @@ export function SpaceEditor({
     if (views.length !== 4 || !location) return false;
     setBusy(true);
     setError("");
+    const controller = new AbortController();
+    analysisController.current = controller;
     try {
       const body = new FormData();
       const geometries = views.map((view) => view.geometry);
@@ -141,21 +204,16 @@ export function SpaceEditor({
       );
       body.append("consent", "true");
       body.append("geometry", JSON.stringify(geometries));
-      const result = await request<Photo>("/exposure/analyze-views", {
+      const response = await request<Photo | AnalysisJob>("/exposure/analyze-views", {
         method: "POST",
         body,
+        signal: controller.signal,
       });
-      setPhoto(result);
-      setPhotoViews(geometries);
-      setSectors(result.suggested_sectors);
-      setComplete(false);
-      setNotes(
-        [result.description, result.visible_sky, ...result.obstacles]
-          .join(". ")
-          .slice(0, 1000),
-      );
-      setNeedsPhoto(false);
-      advance(2);
+      if ("job_id" in response) {
+        sessionStorage.setItem(draftKey, JSON.stringify({ jobId: response.job_id, name, kind, location, geometries }));
+      }
+      const result = "job_id" in response ? await waitForPhoto(response, controller.signal) : response;
+      applyAnalysis(result, geometries);
       return true;
     } catch (e) {
       setError((e as Error).message);
@@ -251,6 +309,7 @@ export function SpaceEditor({
         photo_views: photoViews,
         notes,
       });
+      sessionStorage.removeItem(draftKey);
     } catch (e) {
       setError((e as Error).message);
     } finally {

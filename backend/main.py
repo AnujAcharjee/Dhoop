@@ -145,11 +145,28 @@ async def exposure_views(images: list[UploadFile] = File(), geometry: str = Form
             raise ValueError("Each view must contain an image smaller than 750 KB")
         if os.getenv("GEMINI_API_KEY") and not reserve_ai_call(store, 20000, 2400):
             raise HTTPException(429, "Today's image analysis budget is exhausted. Please try again tomorrow.")
+        if os.getenv("DHOOP_PHOTO_QUEUE_URL"):
+            if not os.getenv("GEMINI_API_KEY"):
+                raise HTTPException(503, "Photo analysis is unavailable until a Gemini API key is configured.")
+            from backend.photo_jobs import enqueue_analysis
+
+            job = await asyncio.to_thread(enqueue_analysis, store, user, data, geometries)
+            return JSONResponse(status_code=202, content=job)
         return await asyncio.to_thread(analyze_views, data, geometries)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(503, str(exc)) from exc
+
+
+@app.get("/exposure/jobs/{key}")
+def exposure_job(key: str, user=Depends(current_user)):
+    from backend.photo_jobs import public_job
+
+    job = store.get(user, "photo_job", key)
+    if not job or job["expires_at"] <= int(utc_now().timestamp()):
+        raise HTTPException(404, "Analysis job not found or expired")
+    return public_job(job)
 
 
 class TaskCreate(BaseModel):

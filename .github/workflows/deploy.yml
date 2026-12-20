@@ -1,0 +1,59 @@
+name: Deploy backend to AWS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: dhoop-backend-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: ap-south-1
+      FRONTEND_ORIGIN: https://dhoop-b1s3p7.amplify.app
+      COGNITO_PREFIX: dhoop-b1s3p7
+      SAM_CLI_TELEMETRY: '0'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: aws-actions/setup-sam@v3
+        with:
+          use-installer: true
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.DHOOP_AWS_ROLE_ARN }}
+          role-session-name: dhoop-${{ github.run_id }}
+          aws-region: ap-south-1
+      - run: python infrastructure/prepare.py
+      - run: sam validate --template-file infrastructure/template.yaml
+      - run: sam build --use-container --template-file infrastructure/template.yaml
+      - name: Deploy CloudFormation stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          account_id=$(aws sts get-caller-identity --query Account --output text)
+          secret_arn=$(aws secretsmanager describe-secret --secret-id dhoop/gemini --query ARN --output text)
+          sam deploy --stack-name dhoop --region "$AWS_REGION" \
+            --s3-bucket "dhoop-deploy-$account_id-$AWS_REGION" \
+            --s3-prefix dhoop \
+            --role-arn "arn:aws:iam::$account_id:role/dhoop-cloudformation-execution" \
+            --parameter-overrides \
+              "FrontendOrigin=$FRONTEND_ORIGIN" \
+              "CognitoDomainPrefix=$COGNITO_PREFIX" \
+              "GeminiSecretArn=$secret_arn" \
+              "LambdaRuntimeRoleArn=arn:aws:iam::$account_id:role/dhoop-lambda-runtime" \
+              "SchedulerInvokeRoleArn=arn:aws:iam::$account_id:role/dhoop-scheduler-invoke" \
+            --no-confirm-changeset --no-fail-on-empty-changeset
+      - name: Verify API health
+        run: |
+          api_url=$(aws cloudformation describe-stacks --stack-name dhoop --query "Stacks[0].Outputs[?OutputKey=='ApiUrl'].OutputValue | [0]" --output text)
+          curl --fail --retry 5 --retry-delay 3 "$api_url/health"

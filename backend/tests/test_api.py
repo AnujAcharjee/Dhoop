@@ -111,3 +111,54 @@ def test_four_view_analysis_combines_all_directions(tmp_path, monkeypatch):
         result = response.json()
         assert len(result["views"]) == 4
         assert [sector["heading"] for sector in result["suggested_sectors"]] == [0, 90, 180, 270]
+
+
+def test_cloud_photo_job_returns_without_gemini_and_cleans_images(tmp_path, monkeypatch):
+    from backend import photo_jobs
+
+    store = SQLiteStore(str(tmp_path / "photo-job.sqlite3"))
+    monkeypatch.setattr(main, "store", store)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("DHOOP_PHOTO_BUCKET", "test-photo-bucket")
+    monkeypatch.setenv("DHOOP_PHOTO_QUEUE_URL", "test-photo-queue")
+    objects = {}
+    messages = []
+
+    class FakeS3:
+        def put_object(self, **kwargs):
+            objects[kwargs["Key"]] = kwargs["Body"]
+
+        def get_object(self, **kwargs):
+            return {"Body": io.BytesIO(objects[kwargs["Key"]])}
+
+        def delete_object(self, **kwargs):
+            objects.pop(kwargs["Key"], None)
+
+    sqs = SimpleNamespace(send_message=lambda **kwargs: messages.append(json.loads(kwargs["MessageBody"])))
+    monkeypatch.setattr(photo_jobs.boto3, "client", lambda service: FakeS3() if service == "s3" else sqs)
+    calls = []
+
+    def analyze(prepared, geometries):
+        calls.append((prepared, geometries))
+        return SimpleNamespace(model_dump=lambda **kwargs: {"description": "Processed"})
+
+    monkeypatch.setattr(photo_jobs, "analyze_prepared_views", analyze)
+    image = io.BytesIO()
+    Image.new("RGB", (100, 100), "skyblue").save(image, format="JPEG")
+    files = [("images", (f"view-{i}.jpg", image.getvalue(), "image/jpeg")) for i in range(4)]
+    geometries = [{"heading": i * 90, "pitch": 0, "fov": 65, "sensor_confirmed": True} for i in range(4)]
+    with TestClient(main.app) as client:
+        response = client.post("/exposure/analyze-views", files=files, data={"consent": "true", "geometry": json.dumps(geometries)})
+        assert response.status_code == 202, response.text
+        job_id = response.json()["job_id"]
+        assert len(objects) == 4
+        assert not calls
+        assert client.get(f"/exposure/jobs/{job_id}").json()["status"] == "QUEUED"
+        message = messages[0]
+        photo_jobs.process_analysis(store, message["owner"], message["job_id"])
+        photo_jobs.process_analysis(store, message["owner"], message["job_id"])
+        result = client.get(f"/exposure/jobs/{job_id}").json()
+        assert result["status"] == "COMPLETED"
+        assert result["result"] == {"description": "Processed"}
+        assert len(calls) == 1
+        assert not objects
