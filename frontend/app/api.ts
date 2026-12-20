@@ -26,6 +26,7 @@ export type Profile = {
   photo_heading?: number | null;
   photo_pitch?: number | null;
   photo_fov?: number | null;
+  facing_heading?: number | null;
   photo_views?: PhotoGeometry[];
 };
 export type Space = { id: string; version: number; profile: Profile };
@@ -73,6 +74,10 @@ export type DirectSunWindow = {
   azimuth: number;
   elevation: number;
 };
+export type SunExplanation = {
+  code: "confirmed" | "cloudy" | "uncertain" | "blocked" | "solar_miss";
+  message: string;
+};
 export type Forecast = {
   space: Space;
   source: string;
@@ -80,6 +85,8 @@ export type Forecast = {
   hours: Hour[];
   days: Day[];
   sun_windows?: DirectSunWindow[];
+  reference_windows?: DirectSunWindow[];
+  sun_explanations?: Record<string, SunExplanation>;
 };
 export type Window = {
   start: string;

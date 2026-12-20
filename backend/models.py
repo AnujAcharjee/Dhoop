@@ -42,6 +42,7 @@ class ExposureProfile(BaseModel):
     photo_heading: float | None = Field(default=None, ge=0, lt=360)
     photo_pitch: float | None = Field(default=None, ge=-80, le=80)
     photo_fov: float | None = Field(default=None, ge=20, le=120)
+    facing_heading: float | None = Field(default=None, ge=0, lt=360)
     photo_views: list[PhotoGeometry] = Field(default_factory=list, max_length=4)
 
     @field_validator("timezone")

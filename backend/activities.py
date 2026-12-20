@@ -61,10 +61,10 @@ def default_requirements(activity: str) -> ActivityRequirements:
 
 
 def evaluate_direct_windows(windows: list[DirectSunWindow], requirements: ActivityRequirements, now: datetime,
-                            forecast: list[SiteHour]) -> list[ActivityWindow]:
+                            forecast: list[SiteHour], allow_uncertain: bool = False) -> list[ActivityWindow]:
     results = []
     for window in windows:
-        if not window.confirmed or not window.weather_sun or window.end <= now:
+        if (not allow_uncertain and not window.confirmed) or not window.weather_sun or window.end <= now:
             continue
         if window.start.hour < requirements.earliest_hour or window.start.hour >= requirements.latest_hour:
             continue
@@ -83,11 +83,16 @@ def evaluate_direct_windows(windows: list[DirectSunWindow], requirements: Activi
             continue
         if max(hour.weather.precipitation_probability for hour in overlapping) > requirements.max_rain_probability:
             continue
+        reason = (
+            "The sun is expected to align with your visible opening during this interval; clouds may interrupt it."
+            if window.confirmed
+            else "Possible sunlight based on your facing direction; confirm your opening for a tighter estimate."
+        )
         results.append(ActivityWindow(
             start=window.start, end=window.end, sunshine_hours=round(window.expected_seconds / 3600, 4),
             lower_hours=round(window.lower_seconds / 3600, 4), upper_hours=round(window.upper_seconds / 3600, 4),
             score=round(100 * window.expected_seconds / seconds),
-            reason="The sun is expected to align with your visible opening during this interval; clouds may interrupt it.",
+            reason=reason,
             meets_requirements=True,
         ))
     return results

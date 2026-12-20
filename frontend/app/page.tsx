@@ -24,6 +24,7 @@ import {
   Home,
   ListTodo,
   MapPin,
+  Pencil,
   Plus,
   RefreshCw,
   Settings,
@@ -50,7 +51,6 @@ import { SpaceEditor } from "./space-editor";
 const directions = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
 const navigation = [
   { id: "today", icon: Home, en: "Today", hi: "आज" },
-  { id: "forecast", icon: CloudSun, en: "Forecast", hi: "पूर्वानुमान" },
   { id: "tasks", icon: ListTodo, en: "My tasks", hi: "मेरे काम" },
   { id: "settings", icon: Settings, en: "Settings", hi: "सेटिंग्स" },
 ];
@@ -598,7 +598,11 @@ export default function Dhoop() {
       { id: string; message: string; at: string }[]
     >([]),
     [showNotifications, setShowNotifications] = useState(false),
-    [activeHistory, setActiveHistory] = useState("");
+    [spaceMenuOpen, setSpaceMenuOpen] = useState(false),
+    [activeHistory, setActiveHistory] = useState(""),
+    [historyLoading, setHistoryLoading] = useState(false),
+    [evaluatingTaskId, setEvaluatingTaskId] = useState("");
+  const spaceMenuRef = useRef<HTMLDivElement>(null);
   const [readNotifications, setReadNotifications] = useState<Set<string>>(
     () => new Set(),
   );
@@ -624,6 +628,26 @@ export default function Dhoop() {
           new Set([...current, ...notifications.map((notice) => notice.id)]),
       );
   }, [showNotifications, notifications]);
+  useEffect(() => {
+    if (!spaceMenuOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (
+        spaceMenuRef.current &&
+        !spaceMenuRef.current.contains(event.target as Node)
+      ) {
+        setSpaceMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSpaceMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [spaceMenuOpen]);
   const space = spaces.find((s) => s.id === spaceId),
     timezone = space?.profile.timezone || "Asia/Kolkata";
   const refresh = useCallback(async () => {
@@ -746,10 +770,24 @@ export default function Dhoop() {
   const daySunWindows = (forecast?.sun_windows ?? []).filter(
     (window) => localDate(window.start, timezone) === selectedDay?.date,
   );
+  const dayReferenceWindows = (forecast?.reference_windows ?? []).filter(
+    (window) => localDate(window.start, timezone) === selectedDay?.date,
+  );
+  const dayExplanation = selectedDay
+    ? forecast?.sun_explanations?.[selectedDay.date]
+    : undefined;
   const confirmedSunWindows = daySunWindows.filter((window) => window.confirmed);
   const availableSunWindows = confirmedSunWindows.filter((window) => window.weather_sun);
-  const nextSunWindow = availableSunWindows.find((window) => new Date(window.end).getTime() > Date.now()) ?? availableSunWindows[0];
-  const displayedSunWindows = confirmedSunWindows.length ? confirmedSunWindows : daySunWindows.filter((window) => window.weather_sun);
+  const availableRefWindows = dayReferenceWindows.filter((window) => window.weather_sun);
+  const nextConfirmedWindow = availableSunWindows.find((window) => new Date(window.end).getTime() > Date.now()) ?? availableSunWindows[0];
+  const nextRefWindow = availableRefWindows.find((window) => new Date(window.end).getTime() > Date.now()) ?? availableRefWindows[0];
+  const nextSunWindow = nextConfirmedWindow ?? (!space?.profile.complete ? nextRefWindow : undefined);
+  const isReferenceOpportunity = !nextConfirmedWindow && !!nextSunWindow;
+  const displayedSunWindows = confirmedSunWindows.length
+    ? confirmedSunWindows
+    : !space?.profile.complete && availableRefWindows.length
+      ? availableRefWindows
+      : daySunWindows.filter((window) => window.weather_sun);
   const active = tasks.filter(
     (t) => !["COMPLETED", "CANCELLED", "EXPIRED"].includes(t.status),
   );
@@ -898,12 +936,35 @@ export default function Dhoop() {
       setBusy(false);
     }
   }
-  async function inspectTask(id: string) {
+  async function inspectTask(id: string, forceOpen = false) {
+    if (!forceOpen && activeHistory === id) {
+      setActiveHistory("");
+      return;
+    }
     setActiveHistory(id);
+    setHistoryLoading(true);
     try {
       setHistory(await request<History[]>(`/tasks/${id}/history`));
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      setHistoryLoading(false);
+    }
+  }
+  async function evaluateTask(id: string) {
+    setEvaluatingTaskId(id);
+    setError("");
+    try {
+      await request<Task>(`/tasks/${id}/evaluate`, { method: "POST" });
+      await refresh();
+      if (activeHistory === id) {
+        await inspectTask(id, true);
+      }
+      emitAlert("Checked latest forecast and updated task.");
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setEvaluatingTaskId("");
     }
   }
   async function advance() {
@@ -912,7 +973,7 @@ export default function Dhoop() {
       await request("/demo/advance", { method: "POST" });
       await refresh();
       await loadForecast(spaceId);
-      if (activeHistory) await inspectTask(activeHistory);
+      if (activeHistory) await inspectTask(activeHistory, true);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -942,61 +1003,158 @@ export default function Dhoop() {
       setError((e as Error).message);
     }
   }
-  const taskCard = (task: Task) => (
-    <article className="task-card" key={task.id}>
-      <div className="task-icon">
-        <ListTodo size={20} />
-      </div>
-      <div className="task-copy">
-        <div className="task-heading">
-          <strong>{task.message}</strong>
-          <span className={`task-state ${task.status.toLowerCase()}`}>
-            {statusLabel(task.status)}
-          </span>
+  const taskCard = (task: Task) => {
+    const taskSpace = spaces.find((s) => s.id === task.space_id);
+    const taskTz = taskSpace?.profile.timezone || timezone;
+    const isTerminal = ["COMPLETED", "CANCELLED", "EXPIRED"].includes(
+      task.status,
+    );
+    const isHistoryOpen = activeHistory === task.id;
+    const isEvaluating = evaluatingTaskId === task.id;
+
+    return (
+      <article
+        className={`task-card${isHistoryOpen ? " expanded" : ""}`}
+        key={task.id}
+      >
+        <div className="task-icon">
+          {task.recommendation ? <Sun size={19} /> : <ListTodo size={19} />}
         </div>
-        <p>
-          {task.recommendation
-            ? `${dateLabel(localDate(task.recommendation.start, spaces.find((s) => s.id === task.space_id)?.profile.timezone || timezone))}, ${clock(task.recommendation.start, spaces.find((s) => s.id === task.space_id)?.profile.timezone || timezone)} – ${clock(task.recommendation.end, spaces.find((s) => s.id === task.space_id)?.profile.timezone || timezone)}`
-            : task.reason || "Waiting for the first evaluation"}
-        </p>
-        {task.recommendation && (
-          <small>
-            {duration(task.recommendation.sunshine_hours)} expected direct
-            sunlight · {task.recommendation.reason}
-          </small>
-        )}
-        {task.agent_explanation && <p>{task.agent_explanation}</p>}
-        <div className="task-actions">
-          <button onClick={() => void inspectTask(task.id)}>
-            Activity log <ArrowUpRight size={13} />
-          </button>
-          {!["COMPLETED", "CANCELLED", "EXPIRED"].includes(task.status) && (
-            <>
-              <button onClick={() => setEditingTask(task)}>
-                Adjust requirements
-              </button>
-              {task.requirements.activity !== "direct_sun" && (
-                <>
-                  <button onClick={() => void updateTask(task.id, "IN_PROGRESS")}>
-                    Start activity
-                  </button>
-                  <button onClick={() => void updateTask(task.id, "COMPLETED")}>
-                    Mark complete
-                  </button>
-                  <button onClick={() => void updateTask(task.id, "POSTPONED")}>
-                    Postpone
-                  </button>
-                </>
+        <div className="task-copy">
+          <div className="task-heading">
+            <div className="task-title-group">
+              <strong>{task.message}</strong>
+              {taskSpace && (
+                <span className="task-space-tag">{taskSpace.profile.name}</span>
               )}
-              <button onClick={() => void updateTask(task.id, "CANCELLED")}>
-                {task.requirements.activity === "direct_sun" ? "Turn off reminder" : "Cancel"}
-              </button>
-            </>
+            </div>
+            <span className={`task-state ${task.status.toLowerCase()}`}>
+              {statusLabel(task.status)}
+            </span>
+          </div>
+          {task.recommendation ? (
+            <div className="task-window">
+              <div className="task-window-time">
+                <Sun size={14} />
+                <strong>
+                  {dateLabel(localDate(task.recommendation.start, taskTz))},{" "}
+                  {clock(task.recommendation.start, taskTz)} –{" "}
+                  {clock(task.recommendation.end, taskTz)}
+                </strong>
+              </div>
+              <small>
+                {duration(task.recommendation.sunshine_hours)} expected direct
+                sunlight · {task.recommendation.reason}
+              </small>
+            </div>
+          ) : (
+            <p className="task-status-note">
+              {task.reason || "Waiting for the first evaluation"}
+            </p>
+          )}
+          {task.agent_explanation && (
+            <p className="task-explanation">{task.agent_explanation}</p>
+          )}
+          <div className="task-actions">
+            <button
+              aria-expanded={isHistoryOpen}
+              className={isHistoryOpen ? "active" : ""}
+              onClick={() => void inspectTask(task.id)}
+            >
+              {isHistoryOpen ? "Hide activity" : "Activity log"}
+              <ChevronDown
+                size={13}
+                className={isHistoryOpen ? "rotated" : ""}
+              />
+            </button>
+            {!isTerminal && (
+              <>
+                <button
+                  disabled={isEvaluating}
+                  onClick={() => void evaluateTask(task.id)}
+                >
+                  <RefreshCw
+                    size={12}
+                    className={isEvaluating ? "spinning" : ""}
+                  />
+                  {isEvaluating ? "Checking…" : "Check now"}
+                </button>
+                <button onClick={() => setEditingTask(task)}>
+                  Adjust requirements
+                </button>
+                {task.requirements.activity !== "direct_sun" && (
+                  <>
+                    <button
+                      onClick={() => void updateTask(task.id, "IN_PROGRESS")}
+                    >
+                      Start activity
+                    </button>
+                    <button
+                      onClick={() => void updateTask(task.id, "COMPLETED")}
+                    >
+                      Mark complete
+                    </button>
+                    <button
+                      onClick={() => void updateTask(task.id, "POSTPONED")}
+                    >
+                      Postpone
+                    </button>
+                  </>
+                )}
+                <button
+                  className="danger-link"
+                  onClick={() => void updateTask(task.id, "CANCELLED")}
+                >
+                  {task.requirements.activity === "direct_sun"
+                    ? "Turn off reminder"
+                    : "Cancel"}
+                </button>
+              </>
+            )}
+          </div>
+          {isHistoryOpen && (
+            <div className="task-history">
+              <div className="task-history-head">
+                <span>Agent activity</span>
+                <button
+                  className="icon-button"
+                  aria-label="Close activity"
+                  onClick={() => setActiveHistory("")}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              {historyLoading ? (
+                <p className="task-history-empty">Loading activity…</p>
+              ) : history.length ? (
+                history
+                  .slice()
+                  .reverse()
+                  .map((item) => (
+                    <div className="timeline" key={item.id}>
+                      <small>
+                        {clock(item.at, taskTz)} · {statusLabel(item.status)}
+                      </small>
+                      {item.steps.map((step, i) => (
+                        <p key={i}>
+                          <Check size={14} />
+                          {step}
+                        </p>
+                      ))}
+                    </div>
+                  ))
+              ) : (
+                <p className="task-history-empty">
+                  No evaluation recorded yet. Click{" "}
+                  <strong>Check now</strong> to run one immediately.
+                </p>
+              )}
+            </div>
           )}
         </div>
-      </div>
-    </article>
-  );
+      </article>
+    );
+  };
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -1036,25 +1194,97 @@ export default function Dhoop() {
           <a href="/" className="mobile-brand">
             <Sun size={25} /> dhoop.
           </a>
-          <div className="space-picker">
-            <MapPin size={18} />
-            <select
+          <div className="space-picker" ref={spaceMenuRef}>
+            <button
+              type="button"
+              className={`space-trigger${spaceMenuOpen ? " open" : ""}`}
               aria-label="Selected space"
-              value={spaceId}
-              onChange={(e) => setSpaceId(e.target.value)}
+              aria-haspopup="listbox"
+              aria-expanded={spaceMenuOpen}
+              onClick={() => setSpaceMenuOpen((open) => !open)}
             >
-              <option value="" disabled>
-                Select a space
-              </option>
-              {spaces.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.profile.name}
-                </option>
-              ))}
-            </select>
-            <ChevronDown size={15} />
+              <span className="space-trigger-pin">
+                <MapPin size={15} />
+              </span>
+              <span className="space-trigger-name">
+                {space ? space.profile.name : t("Select a space", "जगह चुनें")}
+              </span>
+              {space && (
+                <span className="space-trigger-kind">{space.profile.kind}</span>
+              )}
+              <ChevronDown
+                size={15}
+                className={spaceMenuOpen ? "rotated" : ""}
+              />
+            </button>
+            {spaceMenuOpen && (
+              <div
+                className="space-menu"
+                role="listbox"
+                aria-label="Saved spaces"
+              >
+                {spaces.length > 0 ? (
+                  <div className="space-menu-list">
+                    {spaces.map((s) => {
+                      const selected = s.id === spaceId;
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          className={`space-option${selected ? " selected" : ""}`}
+                          onClick={() => {
+                            setSpaceId(s.id);
+                            setSpaceMenuOpen(false);
+                          }}
+                        >
+                          <div className="space-option-copy">
+                            <strong>{s.profile.name}</strong>
+                            <small>
+                              {s.profile.kind}
+                              {s.profile.facing_heading !== null &&
+                              s.profile.facing_heading !== undefined
+                                ? ` · ${directions[Math.round(s.profile.facing_heading / 45) % 8]}`
+                                : ""}
+                            </small>
+                          </div>
+                          {selected && <Check size={15} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="space-menu-empty">No saved spaces yet.</p>
+                )}
+                <div className="space-menu-footer">
+                  <button
+                    type="button"
+                    className="space-menu-add"
+                    onClick={() => {
+                      setSpaceMenuOpen(false);
+                      openEditor();
+                    }}
+                  >
+                    <Plus size={14} />
+                    {t("Add a space", "नई जगह जोड़ें")}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
           <div className="top-actions">
+            {space && (
+              <button
+                type="button"
+                className="top-edit-space"
+                aria-label="Edit space"
+                onClick={() => openEditor(space)}
+              >
+                <Pencil size={15} />
+                <span>{t("Edit space", "जगह बदलें")}</span>
+              </button>
+            )}
             {sample && <span className="sample-label">Sample weather</span>}
             <button
               className="icon-button"
@@ -1106,7 +1336,7 @@ export default function Dhoop() {
         )}
         {loading ? (
           <div className="empty-state">Loading your sunlight…</div>
-        ) : !space && (tab === "today" || tab === "forecast") ? (
+        ) : !space && tab === "today" ? (
           <section className="welcome">
             <div className="welcome-art">
               <div className="welcome-sun" />
@@ -1138,22 +1368,15 @@ export default function Dhoop() {
           </section>
         ) : (
           <div className="content">
-            {(tab === "today" || tab === "forecast") && space && (
+            {tab === "today" && space && (
               <>
                 <div className="page-heading">
                   <div>
                     <p className="eyebrow">
-                      {tab === "today"
-                        ? t("YOUR DAILY SUNLIGHT", "आपकी दैनिक धूप")
-                        : t("LOOK AHEAD", "आगे देखें")}
+                      {t("YOUR DAILY SUNLIGHT", "आपकी दैनिक धूप")}
                     </p>
                     <h1>
-                      {tab === "today"
-                        ? t("Good morning, sunshine.", "सुप्रभात, धूप।")
-                        : t(
-                            "Your sunlight forecast",
-                            "आपकी धूप का पूर्वानुमान",
-                          )}
+                      {t("Today's sun window", "आज की धूप का समय")}
                     </h1>
                     <p>
                       {selectedDay
@@ -1162,12 +1385,6 @@ export default function Dhoop() {
                       · {space.profile.name}
                     </p>
                   </div>
-                  <button
-                    className="secondary"
-                    onClick={() => openEditor(space)}
-                  >
-                    <Compass size={17} /> Edit space
-                  </button>
                 </div>
                 {forecast && selectedDay && current ? (
                   <>
@@ -1195,19 +1412,32 @@ export default function Dhoop() {
                         <div className="hero-window">
                           <Sun size={19} />
                           <div>
-                            <small>Expected direct-sun window</small>
+                            <small>
+                              Next sunlight opportunity
+                            </small>
                             <strong>
                               {nextSunWindow
                                 ? `${clock(nextSunWindow.start, timezone)} – ${clock(nextSunWindow.end, timezone)}`
-                                : confirmedSunWindows.length ? "Opening aligns · cloudy forecast" : space.profile.complete ? "Sun path misses this opening" : "Confirm the visible opening"}
+                                : confirmedSunWindows.length
+                                  ? "Opening aligns · cloudy forecast"
+                                  : dayExplanation?.code === "blocked"
+                                    ? "Blocked by saved shade angles"
+                                    : space.profile.complete
+                                      ? "Sun path misses this opening"
+                                      : "Confirm your facing direction"}
                             </strong>
                           </div>
                         </div>
-                        <p className="hero-description">
-                          {space.profile.complete
-                            ? "Based on your confirmed sky exposure and weather forecast."
-                            : "Some sky directions are uncertain. Confirm your space for a better estimate."}
-                        </p>
+                        <div style={{ marginTop: "0.75rem" }}>
+                          <button
+                            className={sunReminder ? "secondary" : "primary"}
+                            disabled={busy || !!sunReminder}
+                            onClick={() => void enableSunReminder()}
+                          >
+                            <Bell size={17} />{" "}
+                            {sunReminder ? "Reminder enabled" : "Notify me"}
+                          </button>
+                        </div>
                       </div>
                       <SunPath
                         hours={hours}
@@ -1220,11 +1450,8 @@ export default function Dhoop() {
                       <div className="panel-heading">
                         <div>
                           <h2>{t("Direct sunlight timing", "सीधी धूप का समय")}</h2>
-                          <p>When the sun aligns with your opening. Times are approximate to 5 minutes; weather is forecast hourly.</p>
+                          <p>When the sun aligns with your opening.</p>
                         </div>
-                        <button className="secondary" disabled={busy || !!sunReminder} onClick={() => void enableSunReminder()}>
-                          <Bell size={17} /> {sunReminder ? "Reminder enabled" : "Notify me"}
-                        </button>
                       </div>
                       {displayedSunWindows.length ? (
                         <div className="direct-sun-list">
@@ -1237,13 +1464,27 @@ export default function Dhoop() {
                               </div>
                               <div>
                                 <strong>{window.weather_sun ? `${window.expected_seconds < 60 ? "<1" : Math.round(window.expected_seconds / 60)} min expected` : "No direct sun forecast"}</strong>
-                                <p>{window.confirmed ? "Visible opening" : "Possible · confirm opening"}</p>
+                                {window.confirmed && <p>Confirmed opening</p>}
                               </div>
                             </div>
                           ))}
                         </div>
                       ) : (
-                        <p className="field-help">{space.profile.complete ? "The sun's path does not enter the confirmed opening on this day. Check the window direction and visible sky angles if that looks wrong." : "No confirmed direct-sun interval. Review the visible sky angles in your space to improve the estimate."}</p>
+                        <p className="field-help">
+                          {dayExplanation?.message ||
+                            (space.profile.complete
+                              ? "The sun's path does not enter the confirmed opening on this day. Check the window direction and visible sky angles if that looks wrong."
+                              : "No confirmed direct-sun interval. Review the facing direction or visible sky angles in your space to improve the estimate.")}
+                        </p>
+                      )}
+                      {confirmedSunWindows.length === 0 && space.profile.complete && availableRefWindows.length > 0 && (
+                        <p className="field-help">
+                          Direction-based reference: the sun approaches this side around{" "}
+                          <strong>
+                            {availableRefWindows.map((window) => `${clock(window.start, timezone)} – ${clock(window.end, timezone)}`).join(", ")}
+                          </strong>
+                          . Check your saved opening angles in Edit space if that looks unexpected.
+                        </p>
                       )}
                       <p className="field-help">The daily reminder checks the latest forecast and alerts up to 30 minutes before an expected interval. Enable email alerts in Settings to receive reminders with the browser closed.</p>
                     </section>
@@ -1318,12 +1559,6 @@ export default function Dhoop() {
                           </h2>
                           <p>Choose a day to see your sunlight hours.</p>
                         </div>
-                        <button
-                          className="text-button"
-                          onClick={() => setTab("forecast")}
-                        >
-                          View forecast <ArrowRight size={16} />
-                        </button>
                       </div>
                       <div className="week-grid">
                         {forecast.days.map((day, i) => (
@@ -1377,7 +1612,7 @@ export default function Dhoop() {
                 )}
               </>
             )}
-            {(tab === "today" || tab === "tasks") && (
+            {tab === "tasks" && (
               <>
                 <section className="ask-panel">
                   <div className="ask-title">
@@ -1465,41 +1700,6 @@ export default function Dhoop() {
                     </div>
                   )}
                 </section>
-                {activeHistory && (
-                  <section className="panel history">
-                    <div className="panel-heading">
-                      <h2>Agent activity</h2>
-                      <button
-                        className="icon-button"
-                        aria-label="Close activity"
-                        onClick={() => setActiveHistory("")}
-                      >
-                        <X size={18} />
-                      </button>
-                    </div>
-                    {history.length ? (
-                      history
-                        .slice()
-                        .reverse()
-                        .map((item) => (
-                          <div className="timeline" key={item.id}>
-                            <small>
-                              {clock(item.at, timezone)} ·{" "}
-                              {statusLabel(item.status)}
-                            </small>
-                            {item.steps.map((step, i) => (
-                              <p key={i}>
-                                <Check size={14} />
-                                {step}
-                              </p>
-                            ))}
-                          </div>
-                        ))
-                    ) : (
-                      <p>No evaluation recorded yet.</p>
-                    )}
-                  </section>
-                )}
               </>
             )}
             {tab === "settings" && (

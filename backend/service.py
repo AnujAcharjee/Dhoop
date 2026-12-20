@@ -11,7 +11,7 @@ from backend.activities import ActivityRequirements, evaluate_direct_windows, ev
 from backend.agent import explain_plan
 from backend.models import ExposureProfile
 from backend.store import Conflict, utc_now
-from backend.sunlight import calculate_forecast, direct_sun_windows
+from backend.sunlight import calculate_forecast, direct_sun_windows, orientation_windows, zero_sun_explanation
 from backend.weather import ForecastProvider
 
 
@@ -79,8 +79,11 @@ class DhoopService:
                 day["daylight_hours"] = round((daylight["sunset"] - daylight["sunrise"]).total_seconds() / 3600, 2)
             except ValueError:
                 day.update(sunrise=None, sunset=None, daylight_hours=None)
+        sun_windows = direct_sun_windows(hours)
+        ref_windows = orientation_windows(profile, hours)
+        explanations = zero_sun_explanation(profile, hours, sun_windows, ref_windows)
         result = {"space": space, "source": source, "retrieved_at": retrieved.isoformat(), "hours": hours, "days": list(days.values()),
-                  "sun_windows": direct_sun_windows(hours)}
+                  "sun_windows": sun_windows, "reference_windows": ref_windows, "sun_explanations": explanations}
         if len(self.forecast_cache) >= 64:
             self.forecast_cache.pop(next(iter(self.forecast_cache)))
         self.forecast_cache[cache_key] = result
@@ -156,7 +159,14 @@ class DhoopService:
 
     def evaluate_sun_reminder(self, owner, task, requirements, data, now):
         windows = evaluate_direct_windows(data["sun_windows"], requirements, now, data["hours"])
+        reference_windows = []
+        if not data["space"]["profile"].get("complete"):
+            confirmed_dates = {window.start.date() for window in windows}
+            ref_candidates = [window for window in data.get("reference_windows", []) if window.start.date() not in confirmed_dates]
+            reference_windows = evaluate_direct_windows(ref_candidates, requirements, now, data["hours"], allow_uncertain=True)
+            windows = sorted([*windows, *reference_windows], key=lambda window: window.start)
         best = windows[0] if windows else None
+        using_reference = best is not None and best in reference_windows
         zone = ZoneInfo(data["space"]["profile"]["timezone"])
         local = now.astimezone(zone)
         tomorrow = (local + timedelta(days=1)).replace(hour=6, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
@@ -176,9 +186,12 @@ class DhoopService:
             reason = best.reason
         else:
             pending = next((window for window in data["sun_windows"] if window.confirmed and window.start.date() == local.date() and window.end > now), None)
+            if not pending and not data["space"]["profile"].get("complete"):
+                pending = next((window for window in data.get("reference_windows", []) if window.start.date() == local.date() and window.end > now), None)
             next_check = min(now + timedelta(hours=1), max(now + timedelta(minutes=30), pending.start - timedelta(minutes=30))) if pending else tomorrow
             status = "MONITORING"
-            reason = "Waiting for direct sunshine through a confirmed opening. Review your window direction and shade angles if needed."
+            day_exp = (data.get("sun_explanations") or {}).get(local.date().isoformat())
+            reason = day_exp["message"] if day_exp else "Waiting for direct sunshine through your opening."
         if next_check and requirements.deadline:
             next_check = min(next_check, requirements.deadline)
         recommendation = best.model_dump(mode="json") if best else None
@@ -194,7 +207,8 @@ class DhoopService:
                 "steps": ["Checked sun position against your opening", "Combined alignment with forecast sunshine", reason]})
         if should_notify and best:
             start, end = best.start.astimezone(zone), best.end.astimezone(zone)
-            message = (f"Direct sun is expected at {data['space']['profile']['name']} around "
+            label = "Possible sunlight" if using_reference else "Direct sun"
+            message = (f"{label} is expected at {data['space']['profile']['name']} around "
                        f"{start:%H:%M}–{end:%H:%M}. Make the most of this window while the sky permits.")
             self.notify(owner, saved, now, key=f"{task['id']}:direct-sun:{best.start.isoformat()}", message=message)
         return saved

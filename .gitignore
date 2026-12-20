@@ -15,4 +15,5 @@ next-env.d.ts
 .playwright-cli/
 infrastructure/.build/
 WORKING.md
-Z.md
+HACKATHON_SUBMISSION.md
+PLAN.md

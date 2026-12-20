@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import boto3
 
-from backend.exposure import analyze_prepared_views, prepare_views
+from backend.exposure import analyze_prepared_photo, analyze_prepared_views, prepare_image, prepare_views
 from backend.models import PhotoGeometry
 from backend.store import Conflict, utc_now
 
@@ -18,13 +18,20 @@ def delete_images(s3, bucket, keys):
 
 
 def enqueue_analysis(store, owner, images, geometries):
+    return enqueue_prepared(store, owner, prepare_views(images, geometries), [geometry.model_dump(mode="json") for geometry in geometries])
+
+
+def enqueue_single_photo(store, owner, image, heading, pitch=None, fov=None):
+    return enqueue_prepared(store, owner, [prepare_image(image)], [{"heading": heading, "pitch": pitch, "fov": fov}], single=True)
+
+
+def enqueue_prepared(store, owner, prepared, geometry, single=False):
     bucket = os.environ["DHOOP_PHOTO_BUCKET"]
     queue = os.environ["DHOOP_PHOTO_QUEUE_URL"]
-    prepared = prepare_views(images, geometries)
     key = str(uuid4())
-    keys = [f"analysis/{key}/{index}.jpg" for index in range(4)]
+    keys = [f"analysis/{key}/{index}.jpg" for index in range(len(prepared))]
     job = {"id": key, "status": "QUEUED", "keys": keys,
-           "geometry": [geometry.model_dump(mode="json") for geometry in geometries],
+           "geometry": geometry, "single": single,
            "aspects": [aspect for _, aspect in prepared],
            "expires_at": int((utc_now() + timedelta(days=1)).timestamp())}
     s3 = boto3.client("s3")
@@ -72,8 +79,11 @@ def process_analysis(store, owner, key, exhausted=False):
         return
     try:
         images = [s3.get_object(Bucket=bucket, Key=object_key)["Body"].read() for object_key in job["keys"]]
-        geometries = [PhotoGeometry.model_validate(geometry) for geometry in job["geometry"]]
-        result = analyze_prepared_views(list(zip(images, job["aspects"])), geometries)
+        if job.get("single"):
+            result = analyze_prepared_photo(images[0], job["aspects"][0], **job["geometry"][0])
+        else:
+            geometries = [PhotoGeometry.model_validate(geometry) for geometry in job["geometry"]]
+            result = analyze_prepared_views(list(zip(images, job["aspects"])), geometries)
         job = store.put(owner, "photo_job", {**job, "status": "COMPLETED", "result": result.model_dump(mode="json")}, job["version"])
     except Conflict:
         return

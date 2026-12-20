@@ -13,6 +13,10 @@ def sky_visibility(profile: ExposureProfile, bearing: float, altitude: float) ->
     sectors = [sector for sector in profile.sectors if sector.contains_heading(bearing)]
     if any(sector.min_elevation <= altitude <= sector.max_elevation for sector in sectors):
         return True
+    if profile.facing_heading is not None and not profile.complete:
+        delta = abs((bearing - profile.facing_heading + 180) % 360 - 180)
+        if delta > 85:
+            return False
     return False if profile.complete else None
 
 
@@ -64,6 +68,119 @@ def estimate_hour(profile: ExposureProfile, weather: WeatherHour) -> SiteHour:
 
 def calculate_forecast(profile: ExposureProfile, hours: list[WeatherHour]) -> list[SiteHour]:
     return [estimate_hour(profile, hour) for hour in hours]
+
+
+def orientation_heading(profile: ExposureProfile) -> float | None:
+    if profile.facing_heading is not None:
+        return profile.facing_heading
+    if profile.photo_heading is not None:
+        return profile.photo_heading
+    if profile.sectors:
+        return profile.sectors[0].heading
+    return None
+
+
+def orientation_windows(profile: ExposureProfile, hours: list[SiteHour]) -> list[DirectSunWindow]:
+    """Five-minute intervals when the sun is above the horizon on the space's facing side (±85°)."""
+    heading = orientation_heading(profile)
+    if heading is None:
+        return []
+    windows: list[DirectSunWindow] = []
+    for hour in hours:
+        observer = Observer(profile.latitude, profile.longitude)
+        start = hour.start
+        sunshine = hour.weather.sunshine_seconds
+        weather_sun = sunshine > 0
+        facing_seconds = 0
+        for index in range(12):
+            sample_start = start + timedelta(minutes=5 * index)
+            sample_end = sample_start + timedelta(minutes=5)
+            moment = sample_start + timedelta(minutes=2.5)
+            bearing, altitude = azimuth(observer, moment), elevation(observer, moment)
+            if altitude <= 0:
+                continue
+            delta = abs((bearing - heading + 180) % 360 - 180)
+            if delta > 85:
+                continue
+            expected = 300 * sunshine / 3600 * 0.5
+            upper = min(facing_seconds + 300, sunshine) - min(facing_seconds, sunshine)
+            facing_seconds += 300
+            if (windows and windows[-1].end == sample_start
+                    and windows[-1].start.date() == sample_start.date()
+                    and windows[-1].weather_sun == weather_sun):
+                window = windows[-1]
+                window.end = sample_end
+                window.expected_seconds += expected
+                window.upper_seconds += upper
+            else:
+                windows.append(DirectSunWindow(
+                    start=sample_start, end=sample_end, confirmed=False,
+                    weather_sun=weather_sun, expected_seconds=expected, lower_seconds=0.0,
+                    upper_seconds=upper, azimuth=round(bearing, 1), elevation=round(altitude, 1),
+                ))
+    for window in windows:
+        window.expected_seconds = round(window.expected_seconds, 1)
+        window.upper_seconds = round(window.upper_seconds, 1)
+    return windows
+
+
+def zero_sun_explanation(profile: ExposureProfile, hours: list[SiteHour], sun_windows: list[DirectSunWindow],
+                         reference_windows: list[DirectSunWindow]) -> dict[str, dict[str, str]]:
+    """Explain per day why confirmed direct sunlight may be zero or unavailable."""
+    heading = orientation_heading(profile)
+    by_date: dict[str, list[SiteHour]] = {}
+    for hour in hours:
+        by_date.setdefault(hour.start.date().isoformat(), []).append(hour)
+    reasons: dict[str, dict[str, str]] = {}
+    for date, day_hours in by_date.items():
+        day_confirmed = [w for w in sun_windows if w.confirmed and w.start.date().isoformat() == date]
+        day_ref = [w for w in reference_windows if w.start.date().isoformat() == date]
+        if any(w.weather_sun for w in day_confirmed):
+            reasons[date] = {"code": "confirmed", "message": "Direct sun aligns with your confirmed opening."}
+            continue
+        if day_confirmed:
+            reasons[date] = {
+                "code": "cloudy",
+                "message": "The sun lines up with your opening, but the hourly forecast predicts little or no direct sunshine.",
+            }
+            continue
+        if not profile.complete:
+            reasons[date] = {
+                "code": "uncertain",
+                "message": "Opening geometry isn't fully confirmed yet. Showing possible sunlight based on your facing direction."
+                if day_ref else "Opening geometry isn't fully confirmed yet, and the sun stays behind your facing direction today.",
+            }
+            continue
+        if heading is not None and day_ref:
+            observer = Observer(profile.latitude, profile.longitude)
+            heading_matched = False
+            for hour in day_hours:
+                for index in range(12):
+                    moment = hour.start + timedelta(minutes=5 * index + 2.5)
+                    bearing, altitude = azimuth(observer, moment), elevation(observer, moment)
+                    if altitude <= 0:
+                        continue
+                    if any(sector.contains_heading(bearing) for sector in profile.sectors):
+                        heading_matched = True
+                        break
+                if heading_matched:
+                    break
+            if heading_matched:
+                reasons[date] = {
+                    "code": "blocked",
+                    "message": "The sun passes in front of your opening, but your saved building/overhang elevation angles block it.",
+                }
+            else:
+                reasons[date] = {
+                    "code": "solar_miss",
+                    "message": "The sun's path misses your saved opening angles today. Check your facing direction and opening width if that looks wrong.",
+                }
+            continue
+        reasons[date] = {
+            "code": "solar_miss",
+            "message": "The sun stays behind this opening today. Review your saved direction if that looks wrong.",
+        }
+    return reasons
 
 
 def direct_sun_windows(hours: list[SiteHour]) -> list[DirectSunWindow]:

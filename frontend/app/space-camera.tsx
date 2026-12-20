@@ -55,7 +55,7 @@ function readOrientation(event: DeviceOrientationEvent): Reading | null {
   };
 }
 
-async function encodeImage(
+export async function encodeImage(
   source: CanvasImageSource,
   width: number,
   height: number,

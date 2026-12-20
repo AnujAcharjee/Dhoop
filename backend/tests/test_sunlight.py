@@ -96,6 +96,21 @@ def test_unconfirmed_elevation_outside_photo_estimate_remains_uncertain():
     assert sky_visibility(space, 270, 40) is None
 
 
+def test_direction_only_forecast_preserves_hourly_weather_bound():
+    from backend.sunlight import orientation_windows
+
+    room = profile(kind="room", facing_heading=270, complete=False)
+    now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    assert sky_visibility(room, 90, 30) is False
+    assert sky_visibility(room, 240, 15) is None
+    hour = next(hour for hour in sample_weather(room, now) if hour.end.hour == 16).model_copy(update={"sunshine_seconds": 600})
+    forecast = calculate_forecast(room, [hour])
+    windows = orientation_windows(room, forecast)
+    assert windows
+    assert sum(window.upper_seconds for window in windows) <= 600
+    assert all(window.lower_seconds <= window.expected_seconds <= window.upper_seconds for window in windows)
+
+
 def test_direct_sun_reminder_notifies_once_before_short_window(tmp_path):
     from datetime import timedelta
     from backend.service import DhoopService
@@ -121,3 +136,71 @@ def test_direct_sun_reminder_notifies_once_before_short_window(tmp_path):
     notices = store.list("user", "notification")
     assert len(notices) == 1
     assert "Direct sun is expected" in notices[0]["message"]
+
+
+def test_orientation_windows_and_zero_sun_explanations():
+    from backend.sunlight import orientation_windows, zero_sun_explanation
+
+    now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    weather = sample_weather(profile(), now)[:24]
+
+    # Uncertain space with facing_heading only -> orientation reference windows + uncertain code
+    uncertain = profile(kind="room", facing_heading=270, complete=False)
+    hours_u = calculate_forecast(uncertain, weather)
+    sun_u = direct_sun_windows(hours_u)
+    ref_u = orientation_windows(uncertain, hours_u)
+    assert ref_u and all(not w.confirmed for w in ref_u)
+    exp_u = zero_sun_explanation(uncertain, hours_u, sun_u, ref_u)
+    date_key = hours_u[0].start.date().isoformat()
+    assert exp_u[date_key]["code"] == "uncertain"
+
+    # Confirmed narrow west opening that misses winter sun -> solar_miss
+    narrow = profile(kind="room", facing_heading=270, complete=True, sectors=[SkySector(heading=270, width=30)])
+    hours_n = calculate_forecast(narrow, weather)
+    sun_n = direct_sun_windows(hours_n)
+    ref_n = orientation_windows(narrow, hours_n)
+    exp_n = zero_sun_explanation(narrow, hours_n, sun_n, ref_n)
+    assert exp_n[date_key]["code"] == "solar_miss"
+
+    # Confirmed opening whose heading matches the sun, but elevation blocks it -> blocked
+    blocked = profile(kind="room", facing_heading=270, complete=True, sectors=[SkySector(heading=270, width=60, min_elevation=30, max_elevation=80)])
+    hours_b = calculate_forecast(blocked, weather)
+    sun_b = direct_sun_windows(hours_b)
+    ref_b = orientation_windows(blocked, hours_b)
+    exp_b = zero_sun_explanation(blocked, hours_b, sun_b, ref_b)
+    assert exp_b[date_key]["code"] == "blocked"
+
+    # Confirmed opening that aligns with sun, but forecast is cloudy -> cloudy
+    cloudy = [hour.model_copy(update={"sunshine_seconds": 0, "dni": 0}) for hour in weather]
+    aligned = profile(kind="room", facing_heading=270, complete=True, sectors=[SkySector(heading=270, width=60, max_elevation=2)])
+    hours_c = calculate_forecast(aligned, cloudy)
+    sun_c = direct_sun_windows(hours_c)
+    ref_c = orientation_windows(aligned, hours_c)
+    exp_c = zero_sun_explanation(aligned, hours_c, sun_c, ref_c)
+    assert exp_c[date_key]["code"] == "cloudy"
+
+
+def test_uncertain_space_reminder_uses_possible_sunlight(tmp_path):
+    from datetime import timedelta
+    from backend.service import DhoopService
+    from backend.store import SQLiteStore
+    from backend.weather import ForecastProvider
+
+    store = SQLiteStore(str(tmp_path / "uncertain-reminder.sqlite3"))
+    service = DhoopService(store, ForecastProvider(sample=True))
+    room = profile(kind="room", facing_heading=270, complete=False)
+    store.put("user", "space", {"id": "room", "profile": room.model_dump(mode="json")})
+    requirements = default_requirements("direct_sun")
+    now = datetime(2026, 12, 20, 4, 0, tzinfo=timezone.utc)
+    store.put("user", "task", {"id": "reminder", "space_id": "room", "message": "Notify me before sunlight",
+        "requirements": requirements.model_dump(mode="json"), "status": "CREATED", "engine": "deterministic",
+        "next_check": now.isoformat(), "recommendation": None})
+    task = service.evaluate("user", "reminder", now)
+    assert task["status"] == "RECOMMENDED"
+    assert task["recommendation"]
+    assert "Possible sunlight" in task["reason"]
+    start = datetime.fromisoformat(task["recommendation"]["start"])
+    service.evaluate("user", "reminder", start - timedelta(minutes=20))
+    notices = store.list("user", "notification")
+    assert len(notices) == 1
+    assert "Possible sunlight" in notices[0]["message"]

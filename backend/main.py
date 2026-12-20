@@ -125,7 +125,17 @@ async def exposure(image: UploadFile = File(), heading: float | None = Form(None
     if os.getenv("GEMINI_API_KEY") and not reserve_ai_call(store, 5000, 800):
         raise HTTPException(429, "Today's image analysis budget is exhausted. Please try again tomorrow.")
     try:
-        return await asyncio.to_thread(analyze_photo, await image.read(5_000_001), heading, pitch, fov)
+        data = await image.read(750_001)
+        if not data or len(data) > 750_000:
+            raise ValueError("Please use a resized photo smaller than 750 KB")
+        if os.getenv("DHOOP_PHOTO_QUEUE_URL"):
+            if not os.getenv("GEMINI_API_KEY"):
+                raise HTTPException(503, "Photo analysis is unavailable until a Gemini API key is configured.")
+            from backend.photo_jobs import enqueue_single_photo
+
+            job = await asyncio.to_thread(enqueue_single_photo, store, user, data, heading, pitch, fov)
+            return JSONResponse(status_code=202, content=job)
+        return await asyncio.to_thread(analyze_photo, data, heading, pitch, fov)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except RuntimeError as exc:

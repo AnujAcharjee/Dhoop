@@ -162,3 +162,21 @@ def test_cloud_photo_job_returns_without_gemini_and_cleans_images(tmp_path, monk
         assert result["result"] == {"description": "Processed"}
         assert len(calls) == 1
         assert not objects
+
+        single_calls = []
+
+        def analyze_single(image, aspect, heading, pitch, fov):
+            single_calls.append((heading, pitch, fov))
+            return SimpleNamespace(model_dump=lambda **kwargs: {"description": "Window", "suggested_sectors": []})
+
+        monkeypatch.setattr(photo_jobs, "analyze_prepared_photo", analyze_single)
+        single = client.post("/exposure/analyze", files={"image": ("window.jpg", image.getvalue(), "image/jpeg")}, data={"consent": "true", "heading": "270"})
+        assert single.status_code == 202, single.text
+        assert len(objects) == 1 and not single_calls
+        message = messages[-1]
+        photo_jobs.process_analysis(store, message["owner"], message["job_id"])
+        result = client.get(f"/exposure/jobs/{message['job_id']}").json()
+        assert result["status"] == "COMPLETED"
+        assert result["result"]["suggested_sectors"] == []
+        assert single_calls == [(270, None, None)]
+        assert not objects
