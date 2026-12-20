@@ -1307,7 +1307,6 @@ export default function Dhoop() {
               <Bell size={19} />
               {unread > 0 && <i />}
             </button>
-            <SignIn />
           </div>
         </header>
         {showNotifications && (
@@ -1791,6 +1790,24 @@ export default function Dhoop() {
                     />
                   </div>
                 </section>
+                {process.env.NEXT_PUBLIC_COGNITO_DOMAIN &&
+                  process.env.NEXT_PUBLIC_COGNITO_CLIENT_ID && (
+                    <section className="panel">
+                      <h2>{t("Account", "खाता")}</h2>
+                      <div className="setting-row">
+                        <div>
+                          <strong>{t("Session", "सत्र")}</strong>
+                          <p>
+                            {t(
+                              "Sign out of your account on this device.",
+                              "इस डिवाइस पर अपने खाते से साइन आउट करें।",
+                            )}
+                          </p>
+                        </div>
+                        <SignIn />
+                      </div>
+                    </section>
+                  )}
               </>
             )}
           </div>
