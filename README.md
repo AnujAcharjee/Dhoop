@@ -23,7 +23,7 @@ npm run dev
 
 Open `http://localhost:3000`. Interactive API documentation is at `http://localhost:8000/docs`. Local mode uses SQLite and a local development identity, with a background evaluator running while the backend process is alive. The default weather source is Open-Meteo. Use `DHOOP_WEATHER=sample` for a labeled, repeatable demo with no weather-network dependency.
 
-The optional `GEMINI_API_KEY` environment variable enables photo observations and Strands/Gemini planning. Choose `GEMINI_MODEL` if needed. Keep credentials server-side. Without a key, the deterministic activity engine and manual exposure setup remain available.
+Configure `GEMINI_API_KEY` to enable required photo analysis during new space setup and Strands/Gemini planning. Choose `GEMINI_MODEL` if needed. Keep credentials server-side. New spaces require confirmed device location, compass direction and photo analysis. Mobile geolocation and compass access require a secure browser context (HTTPS or localhost). Existing spaces and the explicit sample-weather rooftop demo still support the deterministic activity engine without Gemini.
 
 For persistent local configuration, copy `.env.example` to `.env` and populate the required values. Explicit shell environment variables take precedence. Sample mode uses a manually advanced clock; live mode performs automatic scheduled checks.
 

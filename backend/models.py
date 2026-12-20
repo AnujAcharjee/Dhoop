@@ -21,6 +21,13 @@ class SkySector(BaseModel):
         return abs((azimuth - self.heading + 180) % 360 - 180) <= self.width / 2
 
 
+class PhotoGeometry(BaseModel):
+    heading: float = Field(ge=0, lt=360)
+    pitch: float = Field(ge=-80, le=80)
+    fov: float = Field(ge=20, le=120)
+    sensor_confirmed: bool = False
+
+
 class ExposureProfile(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     latitude: float = Field(ge=-90, le=90)
@@ -32,6 +39,10 @@ class ExposureProfile(BaseModel):
     source: Literal["manual", "photo-assisted", "observed"] = "manual"
     notes: str = Field(default="", max_length=1000)
     floor_height_m: float | None = Field(default=None, ge=0, le=1000)
+    photo_heading: float | None = Field(default=None, ge=0, lt=360)
+    photo_pitch: float | None = Field(default=None, ge=-80, le=80)
+    photo_fov: float | None = Field(default=None, ge=20, le=120)
+    photo_views: list[PhotoGeometry] = Field(default_factory=list, max_length=4)
 
     @field_validator("timezone")
     @classmethod

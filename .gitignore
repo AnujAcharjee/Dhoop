@@ -14,3 +14,5 @@ next-env.d.ts
 .aws-sam/
 .playwright-cli/
 infrastructure/.build/
+WORKING.md
+Z.md

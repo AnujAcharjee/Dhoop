@@ -1,11 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import {
   ArrowRight,
   ArrowUpRight,
+  AlertTriangle,
   Bell,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -20,6 +28,7 @@ import {
   RefreshCw,
   Settings,
   Sun,
+  Trash2,
   Wind,
   X,
 } from "lucide-react";
@@ -35,7 +44,7 @@ import {
   type Space,
   type Task,
 } from "./api";
-import { blankProfile, SpaceEditor } from "./space-editor";
+import { SpaceEditor } from "./space-editor";
 
 const directions = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
 const navigation = [
@@ -49,6 +58,131 @@ const suggestions = [
   "When can I sit in the sun?",
   "Find 2 hours of sun for my plants",
 ];
+type AppAlert = {
+  id: number;
+  message: string;
+  kind: "success" | "notification";
+};
+
+function AppToast({
+  alert,
+  onDismiss,
+}: {
+  alert: AppAlert;
+  onDismiss: (id: number) => void;
+}) {
+  useEffect(() => {
+    const timer = window.setTimeout(() => onDismiss(alert.id), 8000);
+    return () => window.clearTimeout(timer);
+  }, [alert.id, onDismiss]);
+  const Icon = alert.kind === "success" ? CheckCircle2 : Bell;
+  return (
+    <div className={`app-toast ${alert.kind}`} role="status">
+      <Icon size={21} />
+      <div>
+        <strong>{alert.kind === "success" ? "Done" : "Dhoop update"}</strong>
+        <p>{alert.message}</p>
+      </div>
+      <button
+        className="icon-button"
+        aria-label="Dismiss alert"
+        onClick={() => onDismiss(alert.id)}
+      >
+        <X size={17} />
+      </button>
+    </div>
+  );
+}
+
+function SpaceDeleteDialog({
+  target,
+  linkedTasks,
+  busy,
+  error,
+  onClose,
+  onDelete,
+}: {
+  target: Space;
+  linkedTasks: Task[];
+  busy: boolean;
+  error: string;
+  onClose: () => void;
+  onDelete: (cancelTasks: boolean) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    return () => element?.close();
+  }, []);
+  return (
+    <dialog
+      ref={dialog}
+      className="confirm-dialog"
+      aria-labelledby="delete-space-title"
+      aria-describedby="delete-space-description"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy) onClose();
+      }}
+    >
+      <div className="confirm-icon">
+        <Trash2 size={24} />
+      </div>
+      <h2 id="delete-space-title">Delete {target.profile.name}?</h2>
+      <p id="delete-space-description">
+        This removes the saved location and sunlight profile. You cannot undo
+        this action.
+      </p>
+      {linkedTasks.length > 0 && (
+        <div className="confirm-warning">
+          <AlertTriangle size={19} />
+          <div>
+            <strong>
+              {linkedTasks.length} active{" "}
+              {linkedTasks.length === 1 ? "task" : "tasks"}
+            </strong>
+            <p>
+              Deleting this space will cancel these tasks and stop their
+              monitoring. Their activity history will stay available.
+            </p>
+            <ul>
+              {linkedTasks.map((task) => (
+                <li key={task.id}>{task.message}</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="confirm-actions">
+        <button
+          className="secondary"
+          autoFocus
+          disabled={busy}
+          onClick={onClose}
+        >
+          Keep space
+        </button>
+        <button
+          className="danger-button"
+          disabled={busy}
+          onClick={() => onDelete(linkedTasks.length > 0)}
+        >
+          {busy
+            ? "Deleting..."
+            : linkedTasks.length
+              ? "Cancel tasks & delete"
+              : "Delete space"}
+        </button>
+      </div>
+    </dialog>
+  );
+}
 function statusLabel(status: string) {
   return status.charAt(0) + status.slice(1).toLowerCase().replaceAll("_", " ");
 }
@@ -459,6 +593,13 @@ export default function Dhoop() {
     [hourIndex, setHourIndex] = useState(11);
   const [editor, setEditor] = useState(false),
     [editing, setEditing] = useState<Space | undefined>();
+  const [deleteTarget, setDeleteTarget] = useState<Space | null>(null);
+  const [deleteError, setDeleteError] = useState("");
+  const [alerts, setAlerts] = useState<AppAlert[]>([]);
+  const alertId = useRef(0);
+  const previousNotifications = useRef<Set<string> | null>(null);
+  const refreshId = useRef(0);
+  const forecastId = useRef(0);
   const [message, setMessage] = useState(""),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
@@ -471,10 +612,35 @@ export default function Dhoop() {
     >([]),
     [showNotifications, setShowNotifications] = useState(false),
     [activeHistory, setActiveHistory] = useState("");
+  const [readNotifications, setReadNotifications] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const unread = notifications.filter(
+    (notice) => !readNotifications.has(notice.id),
+  ).length;
+  const emitAlert = useCallback(
+    (message: string, kind: AppAlert["kind"] = "success") => {
+      const alert = { id: ++alertId.current, message, kind };
+      setAlerts((current) => [...current.slice(-2), alert]);
+    },
+    [],
+  );
+  const dismissAlert = useCallback(
+    (id: number) =>
+      setAlerts((current) => current.filter((alert) => alert.id !== id)),
+    [],
+  );
+  useEffect(() => {
+    if (showNotifications)
+      setReadNotifications(
+        (current) =>
+          new Set([...current, ...notifications.map((notice) => notice.id)]),
+      );
+  }, [showNotifications, notifications]);
   const space = spaces.find((s) => s.id === spaceId),
     timezone = space?.profile.timezone || "Asia/Kolkata";
   const refresh = useCallback(async () => {
-    setError("");
+    const revision = ++refreshId.current;
     try {
       const [available, taskList, health, notices] = await Promise.all([
         request<Space[]>("/spaces"),
@@ -482,32 +648,50 @@ export default function Dhoop() {
         request<{ weather: string }>("/health"),
         request<typeof notifications>("/notifications"),
       ]);
+      if (revision !== refreshId.current) return;
       setSpaces(available);
       setTasks(taskList);
       setSample(health.weather === "sample");
-      setNotifications(notices);
+      const sorted = notices.slice().sort((a, b) => b.at.localeCompare(a.at));
+      if (previousNotifications.current) {
+        const incoming = sorted.filter(
+          (notice) => !previousNotifications.current!.has(notice.id),
+        );
+        incoming
+          .slice(0, 3)
+          .reverse()
+          .forEach((notice) => emitAlert(notice.message, "notification"));
+      }
+      previousNotifications.current = new Set(
+        notices.map((notice) => notice.id),
+      );
+      setNotifications(sorted);
       setSpaceId((current) =>
         available.some((s) => s.id === current)
           ? current
           : available[0]?.id || "",
       );
     } catch (e) {
-      setError((e as Error).message);
+      if (revision === refreshId.current) setError((e as Error).message);
     } finally {
-      setLoading(false);
+      if (revision === refreshId.current) setLoading(false);
     }
-  }, []);
+  }, [emitAlert]);
   const loadForecast = useCallback(async (id: string) => {
+    const revision = ++forecastId.current;
     if (!id) {
       setForecast(null);
       return;
     }
+    setForecast((current) => (current?.space.id === id ? current : null));
     try {
       const result = await request<Forecast>(`/spaces/${id}/forecast`);
+      if (revision !== forecastId.current) return;
       setForecast(result);
       setDayIndex(0);
       setHourIndex(11);
     } catch (e) {
+      if (revision !== forecastId.current) return;
       setForecast(null);
       setError((e as Error).message);
     }
@@ -589,9 +773,61 @@ export default function Dhoop() {
       { method: editing ? "PUT" : "POST", body: JSON.stringify(profile) },
     );
     setEditor(false);
+    emitAlert(`${saved.profile.name} ${editing ? "updated" : "added"}.`);
     await refresh();
     setSpaceId(saved.id);
     await loadForecast(saved.id);
+  }
+  async function deleteSpace(target: Space, cancelTasks: boolean) {
+    setBusy(true);
+    setDeleteError("");
+    try {
+      await request<void>(
+        `/spaces/${target.id}${cancelTasks ? "?cancel_tasks=true" : ""}`,
+        { method: "DELETE" },
+      );
+      refreshId.current += 1;
+      setSpaces((current) => current.filter((item) => item.id !== target.id));
+      setSpaceId((current) =>
+        current === target.id
+          ? spaces.find((item) => item.id !== target.id)?.id || ""
+          : current,
+      );
+      if (spaceId === target.id) {
+        forecastId.current += 1;
+        setForecast(null);
+      }
+      if (cancelTasks)
+        setTasks((current) =>
+          current.map((task) =>
+            task.space_id === target.id && task.next_check
+              ? {
+                  ...task,
+                  status: "CANCELLED",
+                  recommendation: null,
+                  next_check: null,
+                  reason:
+                    "Cancelled because the associated space was selected for deletion.",
+                  agent_explanation: undefined,
+                }
+              : task,
+          ),
+        );
+      if (editing?.id === target.id) {
+        setEditor(false);
+        setEditing(undefined);
+      }
+      setDeleteTarget(null);
+      emitAlert(
+        `${target.profile.name} deleted.${cancelTasks ? " Linked tasks cancelled." : ""}`,
+      );
+      await refresh();
+    } catch (e) {
+      setDeleteError((e as Error).message);
+      await refresh();
+    } finally {
+      setBusy(false);
+    }
   }
   async function demoSpace() {
     setBusy(true);
@@ -599,9 +835,13 @@ export default function Dhoop() {
       const saved = await request<Space>("/spaces", {
         method: "POST",
         body: JSON.stringify({
-          ...blankProfile,
           name: "Kolkata — rooftop",
+          latitude: 22.5726,
+          longitude: 88.3639,
+          timezone: "Asia/Kolkata",
           kind: "rooftop",
+          source: "manual",
+          notes: "Sample demonstration space",
           sectors: [
             { heading: 0, width: 360, min_elevation: 0, max_elevation: 90 },
           ],
@@ -627,6 +867,7 @@ export default function Dhoop() {
         body: JSON.stringify({ space_id: spaceId, message: message.trim() }),
       });
       setMessage("");
+      emitAlert("Task added. Dhoop will monitor your sunlight.");
       await refresh();
       setTab("tasks");
     } catch (e) {
@@ -637,10 +878,15 @@ export default function Dhoop() {
   }
   async function updateTask(id: string, status: string) {
     try {
-      await request(`/tasks/${id}`, {
+      const updated = await request<Task>(`/tasks/${id}`, {
         method: "PATCH",
         body: JSON.stringify({ status }),
       });
+      emitAlert(
+        status === "COMPLETED" && updated.status === "MONITORING"
+          ? "Activity completed. Dhoop will monitor the next occurrence."
+          : `Task ${statusLabel(updated.status).toLowerCase()}.`,
+      );
       await refresh();
     } catch (e) {
       setError((e as Error).message);
@@ -685,6 +931,7 @@ export default function Dhoop() {
         body: JSON.stringify({ language, email_enabled: value }),
       });
       setEmailEnabled(value);
+      emitAlert(value ? "Email updates enabled." : "Email updates disabled.");
     } catch (e) {
       setError((e as Error).message);
     }
@@ -751,7 +998,6 @@ export default function Dhoop() {
             dhoop<span className="brand-dot">.</span>
           </span>
         </a>
-        <p className="brand-caption">A little more sunshine</p>
         <nav>
           {navigation.map(({ id, icon: Icon, en, hi }) => (
             <button
@@ -812,11 +1058,14 @@ export default function Dhoop() {
             </button>
             <button
               className="icon-button bell"
-              aria-label="Notifications"
+              aria-label={
+                unread ? `Notifications, ${unread} unread` : "Notifications"
+              }
+              aria-expanded={showNotifications}
               onClick={() => setShowNotifications(!showNotifications)}
             >
               <Bell size={19} />
-              {notifications.length > 0 && <i />}
+              {unread > 0 && <i />}
             </button>
             <SignIn />
           </div>
@@ -834,35 +1083,20 @@ export default function Dhoop() {
               </button>
             </div>
             {notifications.length ? (
-              notifications
-                .slice()
-                .reverse()
-                .map((n) => (
-                  <p key={n.id}>
-                    <small>{clock(n.at, timezone)}</small>
-                    {n.message}
-                  </p>
-                ))
+              notifications.map((n) => (
+                <p key={n.id}>
+                  <small>{clock(n.at, timezone)}</small>
+                  {n.message}
+                </p>
+              ))
             ) : (
               <p>No notifications yet.</p>
             )}
           </section>
         )}
-        {error && (
-          <div className="error-banner" role="alert">
-            {error}
-            <button
-              className="icon-button"
-              aria-label="Dismiss error"
-              onClick={() => setError("")}
-            >
-              <X size={18} />
-            </button>
-          </div>
-        )}
         {loading ? (
           <div className="empty-state">Loading your sunlight…</div>
-        ) : !space ? (
+        ) : !space && (tab === "today" || tab === "forecast") ? (
           <section className="welcome">
             <div className="welcome-art">
               <div className="welcome-sun" />
@@ -882,17 +1116,19 @@ export default function Dhoop() {
             <button className="primary" onClick={() => openEditor()}>
               Set up my space <ArrowRight size={19} />
             </button>
-            <button
-              className="secondary"
-              disabled={busy}
-              onClick={() => void demoSpace()}
-            >
-              Explore a Kolkata rooftop
-            </button>
+            {sample && (
+              <button
+                className="secondary"
+                disabled={busy}
+                onClick={() => void demoSpace()}
+              >
+                Explore a sample Kolkata rooftop
+              </button>
+            )}
           </section>
         ) : (
           <div className="content">
-            {(tab === "today" || tab === "forecast") && (
+            {(tab === "today" || tab === "forecast") && space && (
               <>
                 <div className="page-heading">
                   <div>
@@ -1119,6 +1355,7 @@ export default function Dhoop() {
                   <form onSubmit={submit} className="ask-form">
                     <input
                       aria-label="Your activity request"
+                      disabled={!spaceId}
                       placeholder={t(
                         "Find a good day to wash my blankets…",
                         "कंबल धोने के लिए अच्छा दिन खोजें…",
@@ -1128,7 +1365,7 @@ export default function Dhoop() {
                     />
                     <button
                       className="primary"
-                      disabled={busy || !message.trim()}
+                      disabled={busy || !spaceId || !message.trim()}
                       type="submit"
                     >
                       {busy
@@ -1137,9 +1374,19 @@ export default function Dhoop() {
                       <ArrowRight size={17} />
                     </button>
                   </form>
+                  {!spaceId && (
+                    <p className="field-help">
+                      Add a space to create new tasks. Your previous tasks
+                      remain below.
+                    </p>
+                  )}
                   <div className="suggestions">
                     {suggestions.map((s) => (
-                      <button key={s} onClick={() => setMessage(s)}>
+                      <button
+                        key={s}
+                        disabled={!spaceId}
+                        onClick={() => setMessage(s)}
+                      >
                         {s}
                       </button>
                     ))}
@@ -1242,14 +1489,32 @@ export default function Dhoop() {
                             .join(", ") || "Unknown direction"}
                         </p>
                       </div>
-                      <button
-                        className="secondary"
-                        onClick={() => openEditor(s)}
-                      >
-                        Edit
-                      </button>
+                      <div style={{ display: "flex", gap: "8px" }}>
+                        <button
+                          className="secondary"
+                          onClick={() => openEditor(s)}
+                        >
+                          Edit
+                        </button>
+                        <button
+                          className="secondary"
+                          disabled={busy}
+                          aria-label={`Delete ${s.profile.name}`}
+                          onClick={() => {
+                            setDeleteError("");
+                            setDeleteTarget(s);
+                          }}
+                        >
+                          <Trash2 size={15} /> Delete
+                        </button>
+                      </div>
                     </div>
                   ))}
+                  {!spaces.length && (
+                    <p className="field-help">
+                      No saved spaces. Add one to start forecasting sunlight.
+                    </p>
+                  )}
                 </section>
                 <section className="panel">
                   <h2>{t("Language", "भाषा")}</h2>
@@ -1328,8 +1593,47 @@ export default function Dhoop() {
               method: "POST",
             });
             setEditingTask(null);
+            emitAlert("Task requirements updated.");
             await refresh();
           }}
+        />
+      )}
+      <div className="app-alert-stack">
+        {error && (
+          <div className="app-toast error-toast" role="alert">
+            <AlertTriangle size={21} />
+            <div>
+              <strong>Something went wrong</strong>
+              <p>{error}</p>
+            </div>
+            <button
+              className="icon-button"
+              aria-label="Dismiss error"
+              onClick={() => setError("")}
+            >
+              <X size={17} />
+            </button>
+          </div>
+        )}
+        {alerts.map((alert) => (
+          <AppToast key={alert.id} alert={alert} onDismiss={dismissAlert} />
+        ))}
+      </div>
+      {deleteTarget && (
+        <SpaceDeleteDialog
+          target={deleteTarget}
+          linkedTasks={tasks.filter(
+            (task) => task.space_id === deleteTarget.id && !!task.next_check,
+          )}
+          busy={busy}
+          error={deleteError}
+          onClose={() => {
+            setDeleteTarget(null);
+            setDeleteError("");
+          }}
+          onDelete={(cancelTasks) =>
+            void deleteSpace(deleteTarget, cancelTasks)
+          }
         />
       )}
     </div>

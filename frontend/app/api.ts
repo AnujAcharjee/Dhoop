@@ -6,6 +6,12 @@ export type Sector = {
   min_elevation: number;
   max_elevation: number;
 };
+export type PhotoGeometry = {
+  heading: number;
+  pitch: number;
+  fov: number;
+  sensor_confirmed: boolean;
+};
 export type Profile = {
   name: string;
   latitude: number;
@@ -17,6 +23,10 @@ export type Profile = {
   source: "manual" | "photo-assisted" | "observed";
   notes: string;
   floor_height_m?: number | null;
+  photo_heading?: number | null;
+  photo_pitch?: number | null;
+  photo_fov?: number | null;
+  photo_views?: PhotoGeometry[];
 };
 export type Space = { id: string; version: number; profile: Profile };
 export type Hour = {
@@ -106,6 +116,7 @@ export type Photo = {
   visible_sky: string;
   questions: string[];
   suggested_sectors: Sector[];
+  views?: { view: number; description: string }[];
 };
 
 export async function request<T>(

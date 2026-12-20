@@ -1,10 +1,10 @@
 # Three-minute hackathon demonstration
 
-Start the backend with `DHOOP_WEATHER=sample` and a separate SQLite file such as `DHOOP_DB=dhoop-demo.sqlite3`. The UI labels sample weather and supports advancing the task clock one day. Optional Gemini credentials enable live interpretation and photo observations; otherwise manually confirm sky geometry.
+Start the backend with `DHOOP_WEATHER=sample` and a separate SQLite file such as `DHOOP_DB=dhoop-demo.sqlite3`. The UI labels sample weather and supports advancing the task clock one day. Configure Gemini credentials for photo analysis during setup. The explicit sample rooftop remains available for an offline demonstration.
 
-**0:00–0:35 — Personal sunlight.** Open the application and create two spaces at the same Kolkata coordinates: an unobstructed rooftop and a south-east-facing balcony with a 20° obstacle threshold and 55° overhead limit. Switch the space selector and compare expected sunshine under the same weather.
+**0:00–0:35 — Personal sunlight.** Open the application and compare two previously prepared spaces at the same coordinates with different sky exposure. Switch the space selector and compare expected sunshine under the same weather.
 
-**0:35–1:10 — Exposure setup.** Show compass directions, photo upload, optional calibrated view parameters, review of visible sky estimates and user confirmation. Mark unknown sky as uncertain. Select the balcony and inspect the day arc, duration range, hourly chart and seven-day outlook.
+**0:35–1:10 — Exposure setup.** On a phone using HTTPS, detect and confirm the activity spot, enable the compass, confirm the camera direction, take a photo and analyze it with Gemini. Review the automatically estimated sky openings, keeping unseen directions uncertain. Save the space and inspect the day arc, duration range, hourly chart and seven-day outlook.
 
 **1:10–1:55 — Delegate a task.** Ask Dhoop to find time to dry blankets. It interprets the activity and runs the same deterministic exposure and activity engine used in the dashboard. Show the task, timing, environmental decision and activity history. If a window is unavailable, show the monitoring state.
 

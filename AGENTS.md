@@ -10,6 +10,8 @@ Read the relevant rules before changing their scope.
 - [Architecture](.agents/rules/architecture.md) — stack, data flow, storage, repository layout.
 - [Operations](.agents/rules/operations.md) — budget, security, reliability.
 
+For billing, cost estimates, and deployment budgets, consider only AWS services. Exclude third-party services such as Gemini and Open-Meteo from all cost totals.
+
 ## Skills
 
 Load the matching `SKILL.md` under `.agents/skills/` for each implementation task.
@@ -23,6 +25,3 @@ Load the matching `SKILL.md` under `.agents/skills/` for each implementation tas
 ## Working conventions
 
 Inspect existing code and configuration. Keep changes focused and verify affected functionality. Use concise, imperative commit subjects. Keep secrets out of Git. Obtain approval before public deployment or provisioning paid cloud resources.
-
-The user authorizes local Git commits in this repository without per-commit confirmation. Commit each verified implementation milestone separately. Inspect the staged diff before committing.
-

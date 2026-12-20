@@ -2,7 +2,7 @@
 
 ## Inputs
 
-The user confirms coordinates, timezone, activity spot, and open-sky direction. Visible sectors contain a north-clockwise heading, angular width, minimum solar elevation (horizon obstacles), and maximum solar elevation (overhead cover). A complete profile declares other directions blocked; otherwise they are unknown. Multiple sectors allow distinct openings. Optional image analysis estimates visible-sky columns from a photo. Given confirmed heading, approximate horizontal field of view, and pitch, a pinhole projection suggests angular sectors. The user must review these observations before applying them. A single uncalibrated photo cannot determine absolute angles or hidden surroundings reliably.
+For a new space, the app detects device coordinates and timezone, asks the user to confirm their location and direction, and requires a photo of that view. Gemini estimates visible-sky columns. Using the confirmed heading, phone tilt and approximate 65° horizontal field of view, a pinhole projection populates the draft angular sectors for review. Visible sectors contain a north-clockwise heading, angular width, minimum solar elevation (horizon obstacles), and maximum solar elevation (overhead cover). A complete profile declares other directions blocked; otherwise they are unknown. Multiple sectors allow distinct openings. A single uncalibrated photo cannot determine absolute angles or hidden surroundings reliably.
 
 ## Calculation
 

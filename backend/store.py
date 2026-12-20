@@ -23,7 +23,7 @@ class SQLiteStore:
             row = conn.execute("SELECT payload FROM records WHERE owner=? AND kind=? AND id=?", (owner, kind, key)).fetchone()
         return json.loads(row[0]) if row else None
 
-    def list(self, owner, kind):
+    def list(self, owner, kind, consistent=False):
         with self.connect() as conn:
             rows = conn.execute("SELECT payload FROM records WHERE owner=? AND kind=? ORDER BY id", (owner, kind)).fetchall()
         return [json.loads(row[0]) for row in rows]
@@ -63,9 +63,9 @@ class DynamoStore:
         item = self.table.get_item(Key={"pk": owner, "sk": f"{kind}#{key}"}, ConsistentRead=True).get("Item")
         return json.loads(item["payload"]) if item else None
 
-    def list(self, owner, kind):
+    def list(self, owner, kind, consistent=False):
         from boto3.dynamodb.conditions import Key
-        args = {"KeyConditionExpression": Key("pk").eq(owner) & Key("sk").begins_with(f"{kind}#")}
+        args = {"KeyConditionExpression": Key("pk").eq(owner) & Key("sk").begins_with(f"{kind}#"), "ConsistentRead": consistent}
         records = []
         while True:
             page = self.table.query(**args)

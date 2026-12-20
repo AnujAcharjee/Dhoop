@@ -12,15 +12,15 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadF
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from mangum import Mangum
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter
 from dotenv import load_dotenv
 
 from backend.activities import ActivityRequirements
 from backend.agent import reason_with_strands
 from backend.auth import current_user, verified_email
 from backend.budget import reserve_ai_call
-from backend.exposure import analyze_photo
-from backend.models import ExposureProfile
+from backend.exposure import analyze_photo, analyze_views
+from backend.models import ExposureProfile, PhotoGeometry
 from backend.service import DhoopService
 from backend.store import Conflict, create_store, utc_now
 from backend.weather import ForecastProvider, WeatherUnavailable
@@ -101,10 +101,15 @@ def update_space(key: str, profile: ExposureProfile, user=Depends(current_user))
 
 
 @app.delete("/spaces/{key}", status_code=204)
-def delete_space(key: str, user=Depends(current_user)):
+def delete_space(key: str, cancel_tasks: bool = False, user=Depends(current_user)):
     service.space(user, key)
-    if any(task["space_id"] == key and task["next_check"] for task in store.list(user, "task")):
+    active = [task for task in store.list(user, "task", consistent=True) if task["space_id"] == key and task.get("next_check")]
+    if active and not cancel_tasks:
         raise HTTPException(409, "Cancel active tasks before deleting this space")
+    for task in active:
+        service.cancel_space_task(user, task["id"], key)
+    if any(task["space_id"] == key and task.get("next_check") for task in store.list(user, "task", consistent=True)):
+        raise HTTPException(409, "Tasks changed while deleting the space. Please try again.")
     store.delete(user, "space", key)
 
 
@@ -118,9 +123,29 @@ async def exposure(image: UploadFile = File(), heading: float | None = Form(None
     if not consent:
         raise HTTPException(400, "Consent to image analysis is required")
     if os.getenv("GEMINI_API_KEY") and not reserve_ai_call(store, 5000, 800):
-        raise HTTPException(429, "Today's image analysis budget is exhausted; use manual setup")
+        raise HTTPException(429, "Today's image analysis budget is exhausted. Please try again tomorrow.")
     try:
         return await asyncio.to_thread(analyze_photo, await image.read(5_000_001), heading, pitch, fov)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from exc
+
+
+@app.post("/exposure/analyze-views")
+async def exposure_views(images: list[UploadFile] = File(), geometry: str = Form(), consent: bool = Form(False), user=Depends(current_user)):
+    if not consent:
+        raise HTTPException(400, "Consent to image analysis is required")
+    try:
+        geometries = TypeAdapter(list[PhotoGeometry]).validate_json(geometry)
+        if len(images) != 4 or len(geometries) != 4:
+            raise ValueError("Capture four views, one in each compass direction")
+        data = [await image.read(750_001) for image in images]
+        if any(len(image) > 750_000 or not image for image in data):
+            raise ValueError("Each view must contain an image smaller than 750 KB")
+        if os.getenv("GEMINI_API_KEY") and not reserve_ai_call(store, 20000, 2400):
+            raise HTTPException(429, "Today's image analysis budget is exhausted. Please try again tomorrow.")
+        return await asyncio.to_thread(analyze_views, data, geometries)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except RuntimeError as exc:
@@ -187,6 +212,8 @@ def update_task(key: str, data: TaskUpdate, user=Depends(current_user)):
         due = utc_now() + timedelta(days=1)
     else:
         due = utc_now() + timedelta(days=1) if status == "POSTPONED" else utc_now()
+    if status not in {"COMPLETED", "CANCELLED"}:
+        service.space(user, task["space_id"])
     return store.put(user, "task", {**task, "status": status, "next_check": None if status in {"COMPLETED", "CANCELLED"} else due.isoformat()}, task["version"])
 
 

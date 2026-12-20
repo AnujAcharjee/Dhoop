@@ -1,79 +1,29 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
+  ArrowLeft,
   ArrowRight,
   Camera,
+  Check,
   ChevronDown,
-  Compass,
   MapPin,
   Plus,
+  Sun,
   X,
 } from "lucide-react";
 import {
   request,
   type Photo,
+  type PhotoGeometry,
   type Profile,
   type Sector,
   type Space,
 } from "./api";
+import { SpaceCamera, type CapturedView } from "./space-camera";
 
-const directionNames = [
-  "North",
-  "North-east",
-  "East",
-  "South-east",
-  "South",
-  "South-west",
-  "West",
-  "North-west",
-];
-const openings = [
-  { width: 45, label: "A narrow gap" },
-  { width: 90, label: "A corner of the sky" },
-  { width: 180, label: "Open on one side" },
-  { width: 270, label: "Open on most sides" },
-];
-const shadeOptions = [
-  { value: "clear", label: "Nothing in the way", min: 0, max: 90 },
-  { value: "front", label: "Buildings or trees in front", min: 30, max: 90 },
-  { value: "above", label: "Roof or balcony above", min: 0, max: 60 },
-  { value: "both", label: "Both in front and above", min: 30, max: 60 },
-];
-const openSector: Sector = {
-  heading: 0,
-  width: 180,
-  min_elevation: 0,
-  max_elevation: 90,
-};
-
-function savedOpeningLabel(width: number) {
-  const nearest = openings.reduce((closest, option) =>
-    Math.abs(option.width - width) < Math.abs(closest.width - width)
-      ? option
-      : closest,
-  );
-  return `${nearest.label} (saved estimate)`;
-}
-
-function savedShadeLabel(sector: Sector) {
-  if (sector.min_elevation > 0 && sector.max_elevation < 90)
-    return "Shade in front and above (saved estimate)";
-  if (sector.min_elevation > 0) return "Shade in front (saved estimate)";
-  return "Shade above (saved estimate)";
-}
-
-export const blankProfile: Profile = {
-  name: "My balcony",
-  latitude: 22.5726,
-  longitude: 88.3639,
-  timezone: "Asia/Kolkata",
-  kind: "balcony",
-  sectors: [],
-  complete: false,
-  source: "manual",
-  notes: "",
-};
+type Location = Pick<Profile, "latitude" | "longitude" | "timezone">;
+const setupSteps = ["Space details", "Location", "Photo scan", "Review"];
 
 export function SpaceEditor({
   space,
@@ -84,181 +34,223 @@ export function SpaceEditor({
   onSave: (profile: Profile) => Promise<void>;
   onClose: () => void;
 }) {
-  const [profile, setProfile] = useState<Profile>(
-    () => space?.profile || { ...blankProfile },
+  const [name, setName] = useState(space?.profile.name ?? "My balcony");
+  const [kind, setKind] = useState<Profile["kind"]>(
+    space?.profile.kind ?? "balcony",
   );
-  const [located, setLocated] = useState(false);
+  const [location, setLocation] = useState<Location | null>(() =>
+    space
+      ? {
+          latitude: space.profile.latitude,
+          longitude: space.profile.longitude,
+          timezone: space.profile.timezone,
+        }
+      : null,
+  );
+  const [detected, setDetected] = useState<Location | null>(null);
+  const [locating, setLocating] = useState(false);
+  const locationChanged =
+    !!space &&
+    !!location &&
+    (Math.abs(location.latitude - space.profile.latitude) > 0.0001 ||
+      Math.abs(location.longitude - space.profile.longitude) > 0.0001 ||
+      location.timezone !== space.profile.timezone);
   const [photo, setPhoto] = useState<Photo | null>(null);
-  const [file, setFile] = useState<File | null>(null);
-  const [consent, setConsent] = useState(false);
-  const [calibrated, setCalibrated] = useState(false);
-  const [photoHeading, setPhotoHeading] = useState("");
-  const [pitch, setPitch] = useState(0);
-  const [fov, setFov] = useState(65);
+  const [photoViews, setPhotoViews] = useState<PhotoGeometry[]>(
+    space?.profile.photo_views ?? [],
+  );
+  const [scanVersion, setScanVersion] = useState(0);
+  const [sectors, setSectors] = useState<Sector[]>(
+    space?.profile.sectors ?? [],
+  );
+  const [complete, setComplete] = useState(space?.profile.complete ?? false);
+  const [notes, setNotes] = useState(space?.profile.notes ?? "");
+  const [needsPhoto, setNeedsPhoto] = useState(
+    !space || space.profile.source === "manual",
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [step, setStep] = useState(0);
+  const [completed, setCompleted] = useState(0);
+  const form = useRef<HTMLFormElement>(null);
 
-  const singleSector =
-    profile.sectors.length === 1 ? profile.sectors[0] : undefined;
-  const direction = singleSector
-    ? singleSector.width === 360
-      ? "all"
-      : singleSector.heading % 45 === 0
-        ? String(singleSector.heading)
-        : "custom"
-    : profile.sectors.length
-      ? "custom"
-      : profile.complete
-        ? "blocked"
-        : "unknown";
-  const shade =
-    singleSector &&
-    shadeOptions.find(
-      (option) =>
-        option.min === singleSector.min_elevation &&
-        option.max === singleSector.max_elevation,
-    );
-  const defaultLocation =
-    !space &&
-    profile.latitude === blankProfile.latitude &&
-    profile.longitude === blankProfile.longitude;
+  useEffect(() => {
+    form.current?.scrollTo({ top: 0 });
+    form.current
+      ?.querySelector<HTMLElement>(
+        ".setup-panel:not([hidden]) .setup-panel-title",
+      )
+      ?.focus({ preventScroll: true });
+  }, [step]);
 
-  function chooseDirection(value: string) {
-    setProfile((p) => {
-      if (value === "unknown" || value === "blocked") {
-        return {
-          ...p,
-          sectors: [],
-          complete: value === "blocked",
-          source: "manual",
-        };
-      }
-      const previous = p.sectors.length === 1 ? p.sectors[0] : openSector;
-      const sector = {
-        ...previous,
-        heading: value === "all" ? previous.heading : Number(value),
-        width:
-          value === "all" ? 360 : previous.width === 360 ? 180 : previous.width,
-      };
-      return {
-        ...p,
-        sectors: [sector],
-        complete: value === "all",
-        source: "manual",
-      };
-    });
+  function advance(from: number) {
+    setCompleted((current) => Math.max(current, from + 1));
+    setStep(from + 1);
+    setError("");
   }
 
-  function updateSector(index: number, values: Partial<Sector>) {
-    setProfile((p) => ({
-      ...p,
-      sectors: p.sectors.map((sector, i) =>
-        i === index ? { ...sector, ...values } : sector,
-      ),
-      complete:
-        values.heading !== undefined || values.width !== undefined
-          ? false
-          : p.complete,
-    }));
+  function resetPhoto() {
+    setPhoto(null);
+    setPhotoViews([]);
+    setScanVersion((version) => version + 1);
+    setSectors([]);
+    setComplete(false);
+    setNotes("");
+    setNeedsPhoto(true);
+    setCompleted((current) => Math.min(current, 2));
   }
 
   function locate() {
     setError("");
+    setDetected(null);
     if (!navigator.geolocation) {
       setError(
-        "Location unavailable. You can enter it under Location details.",
+        "Location access is unavailable. Open Dhoop on your phone with location enabled.",
       );
       return;
     }
+    setLocating(true);
     navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setProfile((p) => ({
-          ...p,
-          latitude: Number(pos.coords.latitude.toFixed(5)),
-          longitude: Number(pos.coords.longitude.toFixed(5)),
+      ({ coords }) => {
+        setDetected({
+          latitude: coords.latitude,
+          longitude: coords.longitude,
           timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-        }));
-        setLocated(true);
+        });
+        setLocating(false);
       },
-      () =>
+      () => {
+        setLocating(false);
         setError(
-          "Couldn't get your location. Allow location access or use Location details.",
-        ),
+          "Couldn't detect your location. Allow location access and try again.",
+        );
+      },
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 },
     );
   }
 
-  async function analyze() {
-    if (!file) return;
+  async function analyze(views: CapturedView[]): Promise<boolean> {
+    if (views.length !== 4 || !location) return false;
     setBusy(true);
     setError("");
     try {
       const body = new FormData();
-      body.append("image", file);
-      body.append("consent", String(consent));
-      if (calibrated) {
-        const heading = Number(photoHeading);
-        if (
-          !photoHeading ||
-          heading < 0 ||
-          heading >= 360 ||
-          pitch < -80 ||
-          pitch > 80 ||
-          fov < 20 ||
-          fov > 120
-        ) {
-          throw new Error(
-            "Check the camera measurements or turn them off to analyze the photo.",
-          );
-        }
-        body.append("heading", photoHeading);
-        body.append("pitch", String(pitch));
-        body.append("fov", String(fov));
-      }
-      const result = await request<Photo>("/exposure/analyze", {
+      const geometries = views.map((view) => view.geometry);
+      views.forEach((view, index) =>
+        body.append("images", view.image, "view-" + (index + 1) + ".jpg"),
+      );
+      body.append("consent", "true");
+      body.append("geometry", JSON.stringify(geometries));
+      const result = await request<Photo>("/exposure/analyze-views", {
         method: "POST",
         body,
       });
       setPhoto(result);
-      setProfile((p) => ({
-        ...p,
-        source: "photo-assisted",
-        notes: [result.description, result.visible_sky, ...result.obstacles]
+      setPhotoViews(geometries);
+      setSectors(result.suggested_sectors);
+      setComplete(false);
+      setNotes(
+        [result.description, result.visible_sky, ...result.obstacles]
           .join(". ")
           .slice(0, 1000),
-      }));
+      );
+      setNeedsPhoto(false);
+      advance(2);
+      return true;
     } catch (e) {
       setError((e as Error).message);
+      return false;
     } finally {
       setBusy(false);
     }
+  }
+
+  function updateSector(index: number, changes: Partial<Sector>) {
+    setSectors((current) =>
+      current.map((sector, i) =>
+        i === index ? { ...sector, ...changes } : sector,
+      ),
+    );
+    setComplete(false);
   }
 
   async function save(event: FormEvent) {
     event.preventDefault();
     setError("");
-    if (
-      profile.sectors.some(
-        (sector) => sector.heading >= 360 || sector.width <= 0,
-      )
-    ) {
-      setError(
-        "Check the direction and width in Advanced sky details. Use a direction below 360° and a width greater than 0°.",
-      );
+    if (step === 0) {
+      if (!name.trim()) {
+        setError("Enter a name for your space.");
+        return;
+      }
+      advance(0);
+      return;
+    }
+    if (step === 1) {
+      if (locating || (!location && !detected)) return;
+      if (detected) {
+        setLocation(detected);
+        setDetected(null);
+        if (!space) resetPhoto();
+        advance(1);
+        return;
+      }
+      if (
+        !location ||
+        Number.isNaN(location.latitude) ||
+        location.latitude < -90 ||
+        location.latitude > 90 ||
+        Number.isNaN(location.longitude) ||
+        location.longitude < -180 ||
+        location.longitude > 180 ||
+        !location.timezone.trim()
+      ) {
+        setError(
+          "Enter valid latitude (-90 to 90), longitude (-180 to 180), and timezone.",
+        );
+        return;
+      }
+      advance(1);
+      return;
+    }
+    if (step === 2) {
+      if (!needsPhoto) advance(2);
+      return;
+    }
+    if (!name.trim() || !location || needsPhoto || detected || locating) {
+      setError("Confirm your location and analyze all four views first.");
       return;
     }
     if (
-      profile.sectors.some(
-        (sector) => sector.min_elevation >= sector.max_elevation,
+      sectors.some(
+        (s) =>
+          s.heading < 0 ||
+          s.heading >= 360 ||
+          s.width <= 0 ||
+          s.width > 360 ||
+          s.min_elevation >= s.max_elevation,
       )
     ) {
-      setError(
-        "Check the lower and upper sky angles in Advanced sky details. The lower angle must be smaller.",
-      );
+      setError("Check the sky opening directions, widths and angles.");
       return;
     }
     setBusy(true);
     try {
-      await onSave(profile);
+      await onSave({
+        ...space?.profile,
+        ...location,
+        name: name.trim(),
+        kind,
+        sectors,
+        complete,
+        source: photo
+          ? "photo-assisted"
+          : (space?.profile.source ?? "photo-assisted"),
+        photo_heading: photo ? null : space?.profile.photo_heading,
+        photo_pitch: photo ? null : space?.profile.photo_pitch,
+        photo_fov: photo ? null : space?.profile.photo_fov,
+        photo_views: photoViews,
+        notes,
+      });
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -266,8 +258,23 @@ export function SpaceEditor({
     }
   }
 
+  const nextDisabled =
+    busy ||
+    (step === 0 && !name.trim()) ||
+    (step === 1 && (locating || (!location && !detected))) ||
+    (step === 2 && needsPhoto) ||
+    (step === 3 && (!location || needsPhoto || !!detected || !name.trim()));
+  const nextLabel =
+    step === 1 && detected
+      ? "Confirm location & continue"
+      : step === 2 && needsPhoto
+        ? "Analyze four views first"
+        : step === 3
+          ? "Save my space"
+          : "Continue";
+
   return (
-    <div className="overlay" onClick={onClose}>
+    <div className="overlay" onClick={busy ? undefined : onClose}>
       <section
         className="editor space-editor"
         role="dialog"
@@ -276,501 +283,482 @@ export function SpaceEditor({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="editor-heading">
-          <div>
-            <h2>{space ? "Edit your space" : "Where do you enjoy the sun?"}</h2>
-          </div>
-          <button className="icon-button" aria-label="Close" onClick={onClose}>
+          <h2>{space ? "Edit your space" : "Where do you enjoy the sun?"}</h2>
+          <button
+            className="icon-button"
+            aria-label="Close"
+            disabled={busy}
+            onClick={onClose}
+          >
             <X size={21} />
           </button>
         </div>
         <form
           id="space-editor-form"
+          ref={form}
           className="editor-form"
           onSubmit={save}
           onInvalidCapture={(event) => {
-            let details = (event.target as HTMLElement).closest("details");
-            while (details) {
-              details.open = true;
-              details = details.parentElement?.closest("details") ?? null;
-            }
+            const details = (event.target as HTMLElement).closest("details");
+            if (details) details.open = true;
           }}
         >
-          <div className="form-grid">
-            <label>
-              Space name
-              <input
-                required
-                maxLength={80}
-                value={profile.name}
-                onChange={(e) =>
-                  setProfile((p) => ({ ...p, name: e.target.value }))
-                }
-              />
-            </label>
-            <label>
-              Space type
-              <select
-                value={profile.kind}
-                onChange={(e) =>
-                  setProfile((p) => ({
-                    ...p,
-                    kind: e.target.value as Profile["kind"],
-                  }))
-                }
-              >
-                <option value="balcony">Balcony</option>
-                <option value="rooftop">Rooftop</option>
-                <option value="terrace">Terrace</option>
-                <option value="courtyard">Courtyard</option>
-              </select>
-            </label>
-          </div>
-
-          <div className="space-editor-group">
-            <div className="space-location">
-              <div>
-                <h3>
-                  <MapPin size={17} /> Location
-                </h3>
-                <p role="status">
-                  {located
-                    ? "Current location selected"
-                    : defaultLocation
-                      ? "Kolkata (default location)"
-                      : space
-                        ? "Saved location"
-                        : "Location entered manually"}
-                </p>
+          <nav className="setup-timeline" aria-label="Space setup progress">
+            <ol>
+              {setupSteps.map((label, index) => (
+                <li key={label} className={index < completed ? "done" : ""}>
+                  <button
+                    type="button"
+                    className="setup-step"
+                    aria-current={step === index ? "step" : undefined}
+                    aria-label={`Step ${index + 1}, ${label}${index < completed ? ", completed" : ""}`}
+                    disabled={busy || locating || index > step}
+                    onClick={() => {
+                      setStep(index);
+                      setError("");
+                    }}
+                  >
+                    <span className="setup-step-node">{index + 1}</span>
+                    <span className="setup-step-label">{label}</span>
+                  </button>
+                </li>
+              ))}
+            </ol>
+          </nav>
+          <div className="setup-fields">
+            <fieldset
+              className="setup-panel"
+              hidden={step !== 0}
+              disabled={busy || step !== 0}
+            >
+              <h3 className="setup-panel-title" tabIndex={-1}>
+                <Sun size={19} /> Space details
+              </h3>
+              <p className="field-help">
+                Choose an easy-to-recognize name for your spot.
+              </p>
+              <p className="setup-required-note">
+                <span className="required-marker">*</span> Required fields
+              </p>
+              <div className="form-grid setup-detail-grid">
+                <label>
+                  <span>
+                    Space name{" "}
+                    <span className="required-marker" aria-hidden="true">
+                      *
+                    </span>
+                  </span>
+                  <input
+                    required
+                    maxLength={80}
+                    value={name}
+                    onChange={(e) => {
+                      setName(e.target.value);
+                      if (!e.target.value.trim()) setCompleted(0);
+                    }}
+                  />
+                </label>
+                <label>
+                  <span>
+                    Space type{" "}
+                    <span className="required-marker" aria-hidden="true">
+                      *
+                    </span>
+                  </span>
+                  <select
+                    required
+                    value={kind}
+                    onChange={(e) => setKind(e.target.value as Profile["kind"])}
+                  >
+                    <option value="balcony">Balcony</option>
+                    <option value="rooftop">Rooftop</option>
+                    <option value="terrace">Terrace</option>
+                    <option value="courtyard">Courtyard</option>
+                  </select>
+                </label>
               </div>
-              <button type="button" className="secondary" onClick={locate}>
-                Use my location
-              </button>
-            </div>
-            <details className="space-disclosure location-disclosure">
-              <summary>
-                Location details <ChevronDown size={16} />
-              </summary>
-              <div className="disclosure-content">
-                <div className="form-grid">
+            </fieldset>
+            <fieldset
+              className="setup-panel"
+              hidden={step !== 1}
+              disabled={busy || step !== 1}
+            >
+              <h3 className="setup-panel-title" tabIndex={-1}>
+                <MapPin size={19} /> Confirm your location{" "}
+                <span className="required-marker" aria-hidden="true">
+                  *
+                </span>
+              </h3>
+              <p className="field-help">
+                Stand where you want to use the sunlight.
+              </p>
+              <p className="field-help">
+                Use a phone for the most accurate location and compass-guided
+                scan. On a PC, location may be approximate and most PCs lack a
+                compass. Confirm your actual location, then use a movable camera
+                or upload four directional photos. You can view forecasts and
+                manage tasks on either device after saving your space.
+              </p>
+              <p role="status" className="field-help">
+                {detected
+                  ? "New location detected. Confirm to replace the current location or keep the saved values."
+                  : location
+                    ? space
+                      ? locationChanged
+                        ? "Location updated (not saved yet). Re-scan in the next step if your surroundings changed."
+                        : "Saved location loaded. Keep it or update below."
+                      : "Location confirmed"
+                    : "No location selected"}
+              </p>
+              {(detected || location) && (
+                <div className="setup-status">
+                  <MapPin size={19} />
+                  <div>
+                    <strong>
+                      {detected
+                        ? "Detected location"
+                        : space
+                          ? locationChanged
+                            ? "Updated location"
+                            : "Saved location"
+                          : "Confirmed location"}
+                    </strong>
+                    <p className="field-help">
+                      {(() => {
+                        const active = detected ?? location!;
+                        const lat = Number.isFinite(active.latitude)
+                          ? active.latitude.toFixed(5)
+                          : "—";
+                        const lon = Number.isFinite(active.longitude)
+                          ? active.longitude.toFixed(5)
+                          : "—";
+                        return `${lat}, ${lon} · ${active.timezone || "—"}`;
+                      })()}
+                    </p>
+                  </div>
+                </div>
+              )}
+              {space && location && !detected && (
+                <div className="form-grid setup-detail-grid">
                   <label>
-                    Latitude
+                    <span>
+                      Latitude{" "}
+                      <span className="required-marker" aria-hidden="true">
+                        *
+                      </span>
+                    </span>
                     <input
                       type="number"
+                      required
                       min={-90}
                       max={90}
                       step="any"
-                      required
-                      value={profile.latitude}
-                      onChange={(e) => {
-                        setLocated(false);
-                        setProfile((p) => ({
-                          ...p,
-                          latitude: Number(e.target.value),
-                        }));
-                      }}
+                      value={Number.isNaN(location.latitude) ? "" : location.latitude}
+                      onChange={(e) =>
+                        setLocation((current) =>
+                          current
+                            ? { ...current, latitude: e.target.valueAsNumber }
+                            : current,
+                        )
+                      }
                     />
                   </label>
                   <label>
-                    Longitude
+                    <span>
+                      Longitude{" "}
+                      <span className="required-marker" aria-hidden="true">
+                        *
+                      </span>
+                    </span>
                     <input
                       type="number"
+                      required
                       min={-180}
                       max={180}
                       step="any"
-                      required
-                      value={profile.longitude}
-                      onChange={(e) => {
-                        setLocated(false);
-                        setProfile((p) => ({
-                          ...p,
-                          longitude: Number(e.target.value),
-                        }));
-                      }}
-                    />
-                  </label>
-                </div>
-                <label>
-                  Timezone
-                  <input
-                    required
-                    value={profile.timezone}
-                    onChange={(e) =>
-                      setProfile((p) => ({ ...p, timezone: e.target.value }))
-                    }
-                  />
-                </label>
-              </div>
-            </details>
-          </div>
-
-          <div className="space-editor-group">
-            <h3>
-              <Compass size={17} /> Sunlight at your spot
-            </h3>
-            <label>
-              Which way is the sky open?
-              <select
-                value={direction}
-                onChange={(e) => chooseDirection(e.target.value)}
-              >
-                <option value="unknown">I'm not sure</option>
-                <option value="all">Open all around</option>
-                {directionNames.map((name, i) => (
-                  <option key={name} value={i * 45}>
-                    {name}
-                    {name === "East"
-                      ? " (sunrise)"
-                      : name === "West"
-                        ? " (sunset)"
-                        : ""}
-                  </option>
-                ))}
-                <option value="blocked">Completely blocked</option>
-                {direction === "custom" && (
-                  <option value="custom" disabled>
-                    {singleSector
-                      ? `${directionNames[Math.round(singleSector.heading / 45) % 8]} (saved estimate)`
-                      : "Several openings (saved details)"}
-                  </option>
-                )}
-              </select>
-              <span className="field-help">
-                Face the open sky from your spot. Your phone's compass can help.
-              </span>
-            </label>
-            {singleSector && (
-              <div className="form-grid sky-choices">
-                {singleSector.width !== 360 && (
-                  <label>
-                    How much sky can you see?
-                    <select
-                      value={singleSector.width}
+                      value={Number.isNaN(location.longitude) ? "" : location.longitude}
                       onChange={(e) =>
-                        updateSector(0, { width: Number(e.target.value) })
+                        setLocation((current) =>
+                          current
+                            ? { ...current, longitude: e.target.valueAsNumber }
+                            : current,
+                        )
                       }
-                    >
-                      {openings.map((option) => (
-                        <option key={option.width} value={option.width}>
-                          {option.label}
-                        </option>
-                      ))}
-                      {!openings.some(
-                        (option) => option.width === singleSector.width,
-                      ) && (
-                        <option value={singleSector.width} disabled>
-                          {savedOpeningLabel(singleSector.width)}
-                        </option>
-                      )}
-                    </select>
-                  </label>
-                )}
-                <label>
-                  What blocks the sun?
-                  <select
-                    value={shade?.value || "custom"}
-                    onChange={(e) => {
-                      const option = shadeOptions.find(
-                        (item) => item.value === e.target.value,
-                      );
-                      if (option)
-                        updateSector(0, {
-                          min_elevation: option.min,
-                          max_elevation: option.max,
-                        });
-                    }}
-                  >
-                    {shadeOptions.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                    {!shade && (
-                      <option value="custom" disabled>
-                        {savedShadeLabel(singleSector)}
-                      </option>
-                    )}
-                  </select>
-                </label>
-                <p className="field-help">
-                  These choices give Dhoop a rough estimate of shade.
-                </p>
-              </div>
-            )}
-            {profile.sectors.length > 1 && (
-              <p className="field-help">
-                Your saved view has multiple openings. Refine them in Advanced
-                sky details, or choose a new direction to replace them.
-              </p>
-            )}
-            {direction === "unknown" && (
-              <p className="field-help">
-                You can save now and refine this later. Your forecast will have
-                a wider range of possible sunlight.
-              </p>
-            )}
-            {profile.sectors.length > 0 && (
-              <label className="check-label">
-                <input
-                  type="checkbox"
-                  checked={profile.complete}
-                  onChange={(e) =>
-                    setProfile((p) => ({ ...p, complete: e.target.checked }))
-                  }
-                />
-                <span>
-                  I've checked all directions and know where the sky is blocked.
-                </span>
-              </label>
-            )}
-          </div>
-
-          <details className="space-disclosure">
-            <summary>
-              <span>
-                <Camera size={18} /> Add a photo <small>Optional</small>
-              </span>
-              <ChevronDown size={17} />
-            </summary>
-            <div className="disclosure-content">
-              <p className="field-help">
-                Take a photo looking out from your spot, including nearby
-                buildings, trees and any roof above you.
-              </p>
-              <label>
-                Photo of your space
-                <input
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp"
-                  onChange={(e) => {
-                    setFile(e.target.files?.[0] || null);
-                    setPhoto(null);
-                  }}
-                />
-              </label>
-              <label className="check-label">
-                <input
-                  type="checkbox"
-                  checked={consent}
-                  onChange={(e) => setConsent(e.target.checked)}
-                />
-                <span>I agree to send this photo to Gemini for analysis.</span>
-              </label>
-              <details className="space-disclosure location-disclosure">
-                <summary>
-                  Camera measurements (optional) <ChevronDown size={16} />
-                </summary>
-                <div className="disclosure-content">
-                  <label className="check-label">
-                    <input
-                      type="checkbox"
-                      checked={calibrated}
-                      onChange={(e) => setCalibrated(e.target.checked)}
                     />
-                    I know the camera direction, tilt and field of view (with
-                    the camera held level side to side).
                   </label>
-                  {calibrated && (
-                    <>
-                      <label>
-                        Camera heading (degrees from north)
-                        <input
-                          type="number"
-                          min={0}
-                          max={359.99}
-                          step="any"
-                          value={photoHeading}
-                          placeholder="0–359"
-                          onChange={(e) => setPhotoHeading(e.target.value)}
-                        />
-                      </label>
-                      <div className="form-grid">
-                        <label>
-                          Camera tilt (°)
-                          <input
-                            type="number"
-                            min={-80}
-                            max={80}
-                            step="any"
-                            value={pitch}
-                            onChange={(e) => setPitch(Number(e.target.value))}
-                          />
-                        </label>
-                        <label>
-                          Horizontal view angle (°)
-                          <input
-                            type="number"
-                            min={20}
-                            max={120}
-                            step="any"
-                            value={fov}
-                            onChange={(e) => setFov(Number(e.target.value))}
-                          />
-                        </label>
-                      </div>
-                    </>
-                  )}
+                  <label>
+                    <span>
+                      Timezone{" "}
+                      <span className="required-marker" aria-hidden="true">
+                        *
+                      </span>
+                    </span>
+                    <input
+                      type="text"
+                      required
+                      value={location.timezone}
+                      onChange={(e) =>
+                        setLocation((current) =>
+                          current
+                            ? { ...current, timezone: e.target.value }
+                            : current,
+                        )
+                      }
+                    />
+                  </label>
                 </div>
-              </details>
+              )}
+              <div className="setup-action-row">
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={locating}
+                  onClick={locate}
+                >
+                  {locating
+                    ? "Detecting…"
+                    : location
+                      ? "Detect location again"
+                      : "Detect my location"}
+                </button>
+                {detected && location && (
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => setDetected(null)}
+                  >
+                    Keep saved location
+                  </button>
+                )}
+              </div>
+            </fieldset>
+            <fieldset
+              className="setup-panel"
+              hidden={step !== 2}
+              disabled={busy || step !== 2}
+            >
+              <h3 className="setup-panel-title" tabIndex={-1}>
+                <Camera size={19} /> Scan your surroundings{" "}
+                <span className="required-marker" aria-hidden="true">
+                  *
+                </span>
+              </h3>
+              {location &&
+                (needsPhoto ? (
+                  <SpaceCamera
+                    key={scanVersion}
+                    onAnalyze={analyze}
+                    busy={busy}
+                    visible={step === 2}
+                  />
+                ) : (
+                  <>
+                    <div className="setup-status">
+                      <Check size={19} />
+                      <div>
+                        <strong>Photo analysis ready</strong>
+                        <p className="field-help">
+                          Continue to review your estimated sky exposure or scan
+                          again.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={resetPhoto}
+                    >
+                      Scan again
+                    </button>
+                  </>
+                ))}
+            </fieldset>
+            <fieldset
+              className="setup-panel"
+              hidden={step !== 3}
+              disabled={busy || step !== 3}
+            >
+              <h3 className="setup-panel-title" tabIndex={-1}>
+                <Check size={19} /> Review your space
+              </h3>
+              <div className="setup-review">
+                <div>
+                  <span>Space</span>
+                  <strong>{name}</strong>
+                  <small>{kind.charAt(0).toUpperCase() + kind.slice(1)}</small>
+                </div>
+                <div>
+                  <span>Location</span>
+                  <strong>
+                    <Check size={15} /> {locationChanged ? "Updated" : "Confirmed"}
+                  </strong>
+                  {location &&
+                    Number.isFinite(location.latitude) &&
+                    Number.isFinite(location.longitude) && (
+                      <small>
+                        {location.latitude.toFixed(5)},{" "}
+                        {location.longitude.toFixed(5)} · {location.timezone}
+                      </small>
+                    )}
+                </div>
+                <div>
+                  <span>Exposure</span>
+                  <strong>
+                    <Check size={15} />{" "}
+                    {photoViews.length === 4
+                      ? "Four views analyzed"
+                      : "Saved analysis"}
+                  </strong>
+                </div>
+              </div>
+              {photo && (
+                <div className="photo-result" role="status">
+                  <strong>Four-view location assessment</strong>
+                  <p>{photo.description}</p>
+                  <p>{photo.visible_sky}</p>
+                  {photo.views
+                    ?.slice()
+                    .sort((a, b) => a.view - b.view)
+                    .map((view) => (
+                      <p key={view.view}>
+                        <strong>
+                          {["North", "East", "South", "West"][view.view - 1]}:
+                        </strong>{" "}
+                        {view.description}
+                      </p>
+                    ))}
+                  {photo.obstacles.map((obstacle, i) => (
+                    <p key={i}>{obstacle}</p>
+                  ))}
+                  {photo.questions.map((question, i) => (
+                    <p key={i}>{question}</p>
+                  ))}
+                  <p>
+                    {photo.suggested_sectors.length
+                      ? "Sky openings estimated from all four views. Review them before saving."
+                      : "No reliable sky openings detected. The forecast will retain a wide range of uncertainty."}
+                  </p>
+                  <p>
+                    Camera view angles are approximate. Unseen directions stay
+                    uncertain.
+                  </p>
+                </div>
+              )}
               <button
                 type="button"
                 className="secondary"
-                disabled={!file || !consent || busy}
-                onClick={analyze}
+                onClick={() => {
+                  resetPhoto();
+                  setStep(2);
+                }}
               >
-                Analyze photo
+                Scan again
               </button>
-              {photo && (
-                <div className="photo-result">
-                  <strong>What Dhoop noticed</strong>
-                  <p>{photo.description}</p>
-                  <p>{photo.visible_sky}</p>
-                  {photo.questions.map((question) => (
-                    <p key={question}>{question}</p>
-                  ))}
-                  {photo.suggested_sectors.length > 0 && (
-                    <>
-                      <p>
-                        Dhoop found {photo.suggested_sectors.length} sky
-                        openings. You can refine them in Advanced sky details
-                        before saving. Areas outside the photo stay uncertain.
-                      </p>
-                      <button
-                        type="button"
-                        className="secondary"
-                        onClick={() =>
-                          setProfile((p) => ({
-                            ...p,
-                            sectors: photo.suggested_sectors,
-                            complete: false,
-                            source: "photo-assisted",
-                          }))
-                        }
-                      >
-                        Use photo estimates
-                      </button>
-                    </>
-                  )}
-                </div>
-              )}
-            </div>
-          </details>
-
-          <details className="space-disclosure">
-            <summary>
-              <span>
-                Advanced sky details <small>Optional</small>
-              </span>
-              <ChevronDown size={17} />
-            </summary>
-            <div className="disclosure-content">
-              <p className="field-help">
-                Refine the visible sky angles if you know them. You can leave
-                the simple estimates as they are.
-              </p>
-              {profile.sectors.map((sector, i) => (
-                <fieldset className="space-sector" key={i}>
-                  <legend>Sky opening {i + 1}</legend>
-                  <div className="form-grid">
-                    <label>
-                      Direction (° from north)
+              {!needsPhoto && (
+                <details className="space-disclosure">
+                  <summary>
+                    Review sky estimates <ChevronDown size={17} />
+                  </summary>
+                  <div className="disclosure-content">
+                    {sectors.map((sector, i) => (
+                      <fieldset className="space-sector" key={i}>
+                        <legend>Sky opening {i + 1}</legend>
+                        <div className="form-grid">
+                          {(
+                            [
+                              [
+                                "heading",
+                                "Direction (° from north)",
+                                359.99,
+                                0,
+                              ],
+                              ["width", "Width (°)", 360, 0.01],
+                              ["min_elevation", "Lower sky angle (°)", 90, 0],
+                              ["max_elevation", "Upper sky angle (°)", 90, 0],
+                            ] as const
+                          ).map(([field, label, max, min]) => (
+                            <label key={field}>
+                              <span>
+                                {label}{" "}
+                                <span
+                                  className="required-marker"
+                                  aria-hidden="true"
+                                >
+                                  *
+                                </span>
+                              </span>
+                              <input
+                                type="number"
+                                required
+                                min={min}
+                                max={max}
+                                step="any"
+                                value={sector[field]}
+                                onChange={(e) =>
+                                  updateSector(i, {
+                                    [field]: e.target.valueAsNumber,
+                                  })
+                                }
+                              />
+                            </label>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          className="text-button"
+                          onClick={() => {
+                            setSectors((current) =>
+                              current.filter((_, index) => index !== i),
+                            );
+                            setComplete(false);
+                          }}
+                        >
+                          Remove opening
+                        </button>
+                      </fieldset>
+                    ))}
+                    <button
+                      type="button"
+                      className="text-button"
+                      disabled={sectors.length >= 36}
+                      onClick={() => {
+                        setSectors((current) => [
+                          ...current,
+                          {
+                            heading: photoViews[0]?.heading ?? 0,
+                            width: 45,
+                            min_elevation: 0,
+                            max_elevation: 90,
+                          },
+                        ]);
+                        setComplete(false);
+                      }}
+                    >
+                      <Plus size={16} /> Add sky opening
+                    </button>
+                    <label className="check-label">
                       <input
-                        type="number"
-                        min={0}
-                        max={360}
-                        step="any"
-                        value={sector.heading}
-                        onChange={(e) =>
-                          updateSector(i, { heading: Number(e.target.value) })
-                        }
+                        type="checkbox"
+                        checked={complete}
+                        onChange={(e) => setComplete(e.target.checked)}
                       />
+                      I've checked all directions and know where the sky is
+                      blocked.
                     </label>
                     <label>
-                      Width (°)
-                      <input
-                        type="number"
-                        min={0}
-                        max={360}
-                        step="any"
-                        value={sector.width}
-                        onChange={(e) =>
-                          updateSector(i, { width: Number(e.target.value) })
-                        }
-                      />
-                    </label>
-                    <label>
-                      Lower sky angle (°)
-                      <input
-                        type="number"
-                        min={0}
-                        max={90}
-                        step="any"
-                        value={sector.min_elevation}
-                        onChange={(e) =>
-                          updateSector(i, {
-                            min_elevation: Number(e.target.value),
-                          })
-                        }
-                      />
-                    </label>
-                    <label>
-                      Upper sky angle (°)
-                      <input
-                        type="number"
-                        min={0}
-                        max={90}
-                        step="any"
-                        value={sector.max_elevation}
-                        onChange={(e) =>
-                          updateSector(i, {
-                            max_elevation: Number(e.target.value),
-                          })
-                        }
+                      Notes about shade (optional)
+                      <textarea
+                        rows={3}
+                        maxLength={1000}
+                        value={notes}
+                        onChange={(e) => setNotes(e.target.value)}
                       />
                     </label>
                   </div>
-                  <button
-                    type="button"
-                    className="text-button"
-                    onClick={() =>
-                      setProfile((p) => ({
-                        ...p,
-                        sectors: p.sectors.filter((_, index) => index !== i),
-                        complete: false,
-                      }))
-                    }
-                  >
-                    Remove opening
-                  </button>
-                </fieldset>
-              ))}
-              <button
-                type="button"
-                className="text-button"
-                disabled={profile.sectors.length >= 36}
-                onClick={() =>
-                  setProfile((p) => ({
-                    ...p,
-                    sectors: [...p.sectors, { ...openSector, width: 45 }],
-                    complete: false,
-                  }))
-                }
-              >
-                <Plus size={16} /> Add sky opening
-              </button>
-              <label>
-                Notes about shade (optional)
-                <textarea
-                  rows={3}
-                  maxLength={1000}
-                  value={profile.notes}
-                  onChange={(e) =>
-                    setProfile((p) => ({ ...p, notes: e.target.value }))
-                  }
-                  placeholder="Nearby buildings, trees, awning…"
-                />
-              </label>
-            </div>
-          </details>
+                </details>
+              )}
+            </fieldset>
+          </div>
         </form>
         <div className="space-editor-actions">
           {error && (
@@ -778,15 +766,30 @@ export function SpaceEditor({
               {error}
             </p>
           )}
-          <button
-            form="space-editor-form"
-            type="submit"
-            className="primary"
-            disabled={busy}
-          >
-            {busy ? "Working…" : "Save my space"}
-            <ArrowRight size={18} />
-          </button>
+          <div className="setup-action-row">
+            {step > 0 && (
+              <button
+                type="button"
+                className="secondary"
+                disabled={busy || locating}
+                onClick={() => {
+                  setStep((current) => current - 1);
+                  setError("");
+                }}
+              >
+                <ArrowLeft size={17} /> Back
+              </button>
+            )}
+            <button
+              form="space-editor-form"
+              type="submit"
+              className="primary"
+              disabled={nextDisabled}
+            >
+              {busy ? "Working..." : nextLabel}
+              <ArrowRight size={18} />
+            </button>
+          </div>
         </div>
       </section>
     </div>

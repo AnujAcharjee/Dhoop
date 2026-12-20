@@ -27,6 +27,20 @@ class DhoopService:
             raise KeyError("Space not found")
         return record
 
+    def cancel_space_task(self, owner, task_id, space_id):
+        for _ in range(3):
+            task = self.store.get(owner, "task", task_id)
+            if not task or task["space_id"] != space_id or not task.get("next_check"):
+                return task
+            cancelled = {**task, "status": "CANCELLED", "recommendation": None,
+                         "next_check": None, "reason": "Cancelled because the associated space was selected for deletion."}
+            cancelled.pop("agent_explanation", None)
+            try:
+                return self.store.put(owner, "task", cancelled, expected=task["version"])
+            except Conflict:
+                continue
+        raise Conflict("A linked task changed. Please try deleting the space again.")
+
     def now(self, owner):
         if self.provider.sample:
             clock = self.store.get(owner, "demo_clock", "main")
@@ -81,7 +95,12 @@ class DhoopService:
         if task["status"] in {"COMPLETED", "CANCELLED", "EXPIRED"}:
             return task
         requirements = ActivityRequirements.model_validate(task["requirements"])
-        data = self.forecast(owner, task["space_id"], now)
+        try:
+            data = self.forecast(owner, task["space_id"], now)
+        except KeyError:
+            if self.store.get(owner, "space", task["space_id"]) is not None:
+                raise
+            return self.cancel_space_task(owner, task_id, task["space_id"])
         zone = ZoneInfo(data["space"]["profile"]["timezone"])
         local = now.astimezone(zone)
         tomorrow = (local + timedelta(days=1)).replace(hour=6, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
