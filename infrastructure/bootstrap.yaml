@@ -53,6 +53,13 @@ Resources:
           - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
   ExecutionRole:
     Type: AWS::IAM::Role
+    Metadata:
+      cfn-lint:
+        config:
+          # API Gateway v2 requires TagResource/UntagResource on stage creation,
+          # but cfn-lint's apigateway IAM action list omits them (false positive).
+          ignore_checks:
+            - W3037
     Properties:
       RoleName: dhoop-cloudformation-execution
       AssumeRolePolicyDocument:
