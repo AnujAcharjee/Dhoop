@@ -23,50 +23,7 @@ Dhoop estimates when direct sunlight reaches a specific balcony, rooftop, terrac
 
 ## AWS Architecture
 
-```mermaid
-flowchart LR
-  subgraph Client
-    User["Household Browser"]
-    Amplify["AWS Amplify (Next.js)"]
-    Cognito["Amazon Cognito"]
-  end
-
-  subgraph API["API & Storage"]
-    ApiGw["API Gateway (HTTP API)"]
-    ApiFn["API Lambda (FastAPI)"]
-    DDB[("DynamoDB")]
-    S3[("S3 (Photos)")]
-  end
-
-  subgraph Async["Background Workers"]
-    SQS["SQS Queues"]
-    Schedule["EventBridge Scheduler"]
-    SchedFn["Scheduler Lambda"]
-    WorkerFn["Worker & Photo Lambdas"]
-    SNS["Amazon SNS"]
-  end
-
-  subgraph External["External Services"]
-    OpenMeteo["Open-Meteo API"]
-    Gemini["Gemini via Strands"]
-  end
-
-  User --> Amplify
-  User <--> Cognito
-  Amplify --> ApiGw
-  Cognito -.-> ApiGw
-  ApiGw --> ApiFn
-  ApiFn --> DDB
-  ApiFn --> S3
-  ApiFn --> SQS
-
-  Schedule --> SchedFn --> SQS
-  SQS --> WorkerFn
-  WorkerFn --> DDB
-  WorkerFn --> SNS
-  WorkerFn --> OpenMeteo
-  WorkerFn --> Gemini
-```
+![Dhoop AWS Architecture](assets/aws-architecture.jpg)
 
 Infrastructure is defined with AWS SAM in [infrastructure/template.yaml](infrastructure/template.yaml) and deployed via [.github/workflows/deploy.yml](.github/workflows/deploy.yml).
 
@@ -129,6 +86,7 @@ Pop-Location
 
 ```text
 Dhoop/
+├── assets/             Architecture diagram and static project media
 ├── backend/            FastAPI app, solar calculations, weather adapter, task engine, workers, tests
 ├── frontend/           Next.js client, guided space setup, forecast view, task dashboard
 ├── infrastructure/     AWS SAM templates, bootstrap stack, build and deployment scripts
