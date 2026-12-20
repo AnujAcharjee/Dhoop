@@ -1687,8 +1687,10 @@ export default function Dhoop() {
                       </button>
                     )}
                   </div>
-                  {tasks.length ? (
-                    tasks.map(taskCard)
+                  {tasks.some((task) => task.status !== "CANCELLED") ? (
+                    tasks
+                      .filter((task) => task.status !== "CANCELLED")
+                      .map(taskCard)
                   ) : (
                     <div className="task-empty">
                       <ListTodo size={25} />
